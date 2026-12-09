@@ -1,13 +1,14 @@
-// STAR RIFT - a first-person vector-graphics space shooter for the TENSTAR TS-ESP32-S3 (1.14"
+// RIFT RUNNER - a cockpit-view vector-graphics space shooter for the TENSTAR TS-ESP32-S3 (1.14"
 // ST7789 240x135 + QMI8658C IMU). Hold the board like a handheld console (USB on the left) and
 // tilt it to fly: bank left/right to slide sideways, tip the top edge away to dive and towards
 // you to climb. The crosshair and your ship follow the tilt angle directly.
 //
 // Each wave has three phases:
-//   1. SPACE   - shoot down the swooping fighters (and their plasma bolts)
-//   2. SURFACE - skim the fortress surface, dodge the towers, shoot the turrets on top
-//   3. RIFT    - fly down a narrow canyon dodging beams, pylons and gates, then shoot the reactor
-//                core in the end wall. Miss it and you come around for another run.
+//   1. SPACE   - Hornet fighters dive at you and spin snowflake bolts your way; the Citadel looms
+//   2. SURFACE - skim the Citadel's surface, dodge the towers, shoot the turrets on top
+//   3. CHANNEL - race down a narrow channel: duck under or hop over bridges, dodge pylons and walls,
+//                fight off the Hornets that drop in ahead, then hit the reactor vent in the floor
+//                at the end. Miss it and you come around for another run.
 //
 //  * Core 1 (loop): game logic at a fixed 120 steps/s, rendering at 60 fps into a double-buffered
 //    framebuffer that is streamed to the LCD by SPI DMA while the next frame is drawn
@@ -50,7 +51,7 @@
 #define SW  240
 #define SH  135
 #define CX0 120.0f       // screen centre / vanishing point
-#define CY0 67.0f
+#define CY0 58.0f        // (raised: the cockpit dashboard covers the bottom)
 
 // ---------------- Tuning ----------------
 #define STEP_HZ     120        // game steps per second (2 per rendered frame)
@@ -65,7 +66,7 @@
 #define FOC         110.0f     // focal length in pixels
 #define ZNEAR       1.5f
 #define CRX         95.0f      // crosshair travel from the centre at full tilt (px)
-#define CRY         52.0f
+#define CRY         44.0f
 #define SHIP_R      1.8f       // ship collision half-size
 #define CAN_W       26.0f      // rift half-width
 #define CAN_H       44.0f      // rift depth
@@ -214,14 +215,15 @@ static void rectZ(float x0, float y0, float x1, float y1, float z, Col c, float 
 }
 
 // ---------------- Models ----------------
-// Wraith fighter: a swept arrowhead with a dorsal fin, nose along +z
-static const float WRAITH_V[][3] = {{0, 0, 6}, {-2, 0, 0}, {2, 0, 0}, {0, 1.5f, 0}, {0, -1.5f, 0}, {0, 0, -3},
-                                    {-7, -2, -4}, {7, -2, -4}, {0, 4, -4}};
+// Hornet fighter: a diamond-section body with two forward pincer blades and twin tail fins, nose +z
+static const float WRAITH_V[][3] = {{0, 0, 4}, {-1.5f, 0, 0}, {1.5f, 0, 0}, {0, 1.2f, 0}, {0, -1.2f, 0}, {0, 0, -3},
+                                    {-5.5f, -0.5f, 5}, {-4, 0, -1.5f}, {5.5f, -0.5f, 5}, {4, 0, -1.5f}, {-2, 3, -3.5f}, {2, 3, -3.5f}};
 static const uint8_t WRAITH_E[][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 3}, {3, 2}, {2, 4}, {4, 1}, {1, 5}, {2, 5},
-                                      {3, 5}, {4, 5}, {1, 6}, {6, 5}, {2, 7}, {7, 5}, {3, 8}, {8, 5}};
-#define WRAITH_NV 9
-#define WRAITH_NE 18
-// the Bastion: an icosahedron (built at startup) with an orbital ring
+                                      {3, 5}, {4, 5}, {1, 6}, {7, 6}, {1, 7}, {2, 8}, {9, 8}, {2, 9}, {3, 10}, {10, 5},
+                                      {3, 11}, {11, 5}};
+#define WRAITH_NV 12
+#define WRAITH_NE 22
+// icosahedron (built at startup; unused by the Citadel, kept for reference shapes)
 static float ICO_V[12][3];
 static uint8_t ICO_E[30][2];
 
@@ -248,14 +250,47 @@ static void drawModel(const float (*v)[3], int nv, const uint8_t (*e)[2], int ne
   V3 t[16]; xformModel(v, nv, pos, R, s, t);
   for (int i = 0; i < ne; i++) line3(t[e[i][0]], t[e[i][1]], c, in, glow);
 }
+// the Citadel: a wire globe (latitude rings + meridians) inside three tilted orbital rings
+#define NGLOBE 160
+static float GLOBE[NGLOBE][2][3];
+static int nGlobe = 0;
+static void globeSeg(float x0, float y0, float z0, float x1, float y1, float z1) {
+  if (nGlobe >= NGLOBE) return;
+  float *a = GLOBE[nGlobe][0], *b = GLOBE[nGlobe][1];
+  a[0] = x0; a[1] = y0; a[2] = z0; b[0] = x1; b[1] = y1; b[2] = z1; nGlobe++;
+}
+static void buildGlobe() {
+  const int SEG = 16;
+  for (int la = -2; la <= 2; la++) {                     // latitude rings
+    const float phi = la * 0.52f, y = sinf(phi), r = cosf(phi);
+    for (int i = 0; i < SEG; i++) {
+      const float a0 = i * 6.2832f / SEG, a1 = (i + 1) * 6.2832f / SEG;
+      globeSeg(cosf(a0) * r, y, sinf(a0) * r, cosf(a1) * r, y, sinf(a1) * r);
+    }
+  }
+  for (int m = 0; m < 8; m++) {                          // meridians
+    const float th = m * 3.1416f / 4;
+    for (int i = 0; i < 8; i++) {
+      const float p0 = -1.5708f + i * 3.1416f / 8, p1 = p0 + 3.1416f / 8;
+      globeSeg(cosf(p0) * cosf(th), sinf(p0), cosf(p0) * sinf(th), cosf(p1) * cosf(th), sinf(p1), cosf(p1) * sinf(th));
+    }
+  }
+}
 static void drawBastion(V3 pos, float r, const M3 &R, Col c, float in) {
-  drawModel(ICO_V, 12, ICO_E, 30, pos, R, r, c, in);
-  V3 prev = {0, 0, 0};
-  for (int i = 0; i <= 24; i++) {
-    const float a = i * 6.2832f / 24;
-    const V3 q = mv(R, cosf(a) * r * 1.55f, 0, sinf(a) * r * 1.55f), w = {pos.x + q.x, pos.y + q.y, pos.z + q.z};
-    if (i) line3(prev, w, c, in * 0.8f);
-    prev = w;
+  for (int i = 0; i < nGlobe; i++) {
+    const V3 a = mv(R, GLOBE[i][0][0] * r, GLOBE[i][0][1] * r, GLOBE[i][0][2] * r);
+    const V3 b = mv(R, GLOBE[i][1][0] * r, GLOBE[i][1][1] * r, GLOBE[i][1][2] * r);
+    line3({pos.x + a.x, pos.y + a.y, pos.z + a.z}, {pos.x + b.x, pos.y + b.y, pos.z + b.z}, c, in);
+  }
+  for (int k = 0; k < 3; k++) {                          // orbital rings
+    const M3 T = mmul(R, mmul(rotZ(0.5f + k * 1.05f), rotX(0.25f * k)));
+    V3 prev = {0, 0, 0};
+    for (int i = 0; i <= 28; i++) {
+      const float a = i * 6.2832f / 28;
+      const V3 q = mv(T, cosf(a) * r * 1.5f, 0, sinf(a) * r * 1.5f), w = {pos.x + q.x, pos.y + q.y, pos.z + q.z};
+      if (i) line3(prev, w, k == 1 ? CYAN : c, in * 0.7f);
+      prev = w;
+    }
   }
 }
 
@@ -362,7 +397,7 @@ static void drawSky(Col horizon) {        // fixed stars above the horizon + the
 }
 
 // ---------------- Game data ----------------
-struct Enemy { bool on; int delay, fireCool; float t, ax, ay, wx, wy, wz, phx, phy, leave; V3 p, prev; };
+struct Enemy { bool on, chan; int delay, fireCool, life; float t, ax, ay, wx, wy, wz, phx, phy, leave, enter; V3 p, prev; };
 #define MAXEN 5
 static Enemy en[MAXEN];
 struct Bolt { bool on; V3 p, v; float spin; };
@@ -381,6 +416,7 @@ enum { S_TITLE, S_SPACE, S_SURFACE, S_CANYON, S_MISS, S_BOOM, S_DEAD };
 static int state = S_TITLE, scene = S_SPACE, stateT = 0;
 static int score = 0, hiScore = 0, wave = 1, shields = START_SHIELDS, kills = 0, need = 8, bonus = 0, spaceEndT = -1;
 static float dist = 0, phaseLen = 0, nextSpawn = 0, diff = 1, coreX = 0, coreY = 0;
+static int chanSpawnT = 0;
 static float mapRX = 40, mapBY = 0, mapRY = 25;   // tilt -> ship position for the current phase
 static float kx = 0, ky = 0;                       // control deflection, -1..1
 static int fireCool = 0, laserT = 0, hitT = 0, invulT = 0, whiteT = 0, bannerT = 0;
@@ -424,8 +460,8 @@ static void startCanyon(bool retry) {
   state = scene = S_CANYON; stateT = 0; clearEntities();
   dist = 0; phaseLen = fminf(3200 + 300 * wave, 5000); nextSpawn = 330; worldSpeed = 1.8f * waveSpeed();
   mapRX = CAN_W - 5; mapBY = CAN_H / 2; mapRY = CAN_H / 2 - 5;
-  coreX = srand1() * (CAN_W - 9); coreY = 9 + frand() * (CAN_H - 18);
-  if (retry) setBanner("SECOND RUN", "HIT THE CORE", 200); else setBanner("ENTER THE RIFT", "SHOOT THE CORE AT THE END", 220);
+  coreX = srand1() * (CAN_W - 9); coreY = 0; chanSpawnT = STEP_HZ * 4;
+  if (retry) setBanner("SECOND RUN", "HIT THE VENT", 200); else setBanner("CHANNEL RUN", "SHOOT THE VENT IN THE FLOOR", 220);
 }
 static void startBoom() {
   state = scene = S_BOOM; stateT = 0; clearEntities();
@@ -467,11 +503,26 @@ static void fireBolt(V3 from, float closing) {
   }
 }
 static void enemyPos(Enemy &e) {
+  if (e.chan) {   // channel Hornets fly with you, weaving ahead; they drop in from above and climb out
+    e.p.x = e.ax * sinf(e.wx * e.t + e.phx);
+    e.p.y = CAN_H * 0.62f + e.ay * sinf(e.wy * e.t + e.phy) + e.enter * 0.25f + e.leave * 0.6f;
+    e.p.z = 115 + 45 * sinf(e.wz * e.t) + e.enter + e.leave;
+    return;
+  }
   e.p.x = e.ax * sinf(e.wx * e.t + e.phx);
   e.p.y = e.ay * sinf(e.wy * e.t + e.phy);
   e.p.z = 225 + 175 * cosf(e.wz * e.t) + e.leave;
 }
+static void spawnChanEnemy(Enemy &e) {
+  e = {};
+  e.on = e.chan = true; e.enter = 300; e.life = STEP_HZ * 7;
+  e.ax = CAN_W - 8; e.ay = 6; e.wx = 0.012f + frand() * 0.01f; e.wy = 0.015f + frand() * 0.01f; e.wz = 0.01f + frand() * 0.008f;
+  e.phx = frand() * 6.28f; e.phy = frand() * 6.28f;
+  enemyPos(e); e.prev = e.p;
+  e.fireCool = 150 + xr() % 120;
+}
 static void spawnEnemy(Enemy &e) {
+  e.chan = false; e.enter = 0;
   e.on = true; e.t = 0; e.leave = 0;
   e.ax = 35 + frand() * 45; e.ay = 12 + frand() * 28;
   e.wx = 0.005f + frand() * 0.007f; e.wy = 0.006f + frand() * 0.008f; e.wz = (0.0075f + frand() * 0.004f) * (0.9f + 0.1f * diff);
@@ -480,6 +531,7 @@ static void spawnEnemy(Enemy &e) {
   e.fireCool = 120 + xr() % 200;
 }
 static M3 enemyRot(const Enemy &e) {
+  if (e.chan) return mmul(rotZ(clampf((e.p.x - e.prev.x) * -0.8f, -0.7f, 0.7f)), rotX(clampf((e.p.y - e.prev.y) * -0.5f, -0.5f, 0.5f)));
   const float vx = e.p.x - e.prev.x, vy = e.p.y - e.prev.y, vz = e.p.z - e.prev.z;
   const float yaw = atan2f(vx, vz), pitch = -atan2f(vy, sqrtf(vx * vx + vz * vz) + 1e-4f);
   return mmul(mmul(rotY(yaw), rotX(pitch)), rotZ(sinf(e.t * 0.03f) * 0.6f));
@@ -508,10 +560,12 @@ static void spawnObstacle(float z) {
   for (auto &q : obs) if (!q.on) { o = &q; break; }
   if (!o) return;
   const float xMin = -mapRX, xMax = mapRX, yMin = mapBY - mapRY, yMax = mapBY + mapRY;
-  o->on = true; o->checked = false; o->z = z; o->type = xr() % 4; o->sx = o->sy = 999;
+  const uint32_t roll = xr() % 10;
+  o->on = true; o->checked = false; o->z = z; o->type = roll < 5 ? O_BEAM : roll < 7 ? O_PYLON : roll < 8 ? O_GATE : O_HALF;
+  o->sx = o->sy = 999;
   switch (o->type) {
-    case O_BEAM: {   // horizontal bar across the rift: go over or under
-      o->a = 10 + frand() * 20;
+    case O_BEAM: {   // bridge across the channel: duck under it or hop over it
+      o->a = (xr() & 1) ? 7 + frand() * 8 : 24 + frand() * 8;
       const float below = o->a - SHIP_R - yMin, above = yMax - (o->a + 5 + SHIP_R);
       o->sy = below > above ? (yMin + o->a - SHIP_R) / 2 : (o->a + 5 + SHIP_R + yMax) / 2;
       break;
@@ -553,10 +607,10 @@ static int findTarget(float cx, float cy, int &idx) {
     const float dx = sx - cx, dy = sy - cy;
     if (dx * dx + dy * dy < r * r && z < bestZ) { bestZ = z; kind = k; idx = i; }
   };
-  if (state == S_SPACE) for (int i = 0; i < MAXEN; i++) if (en[i].on) test(en[i].p.x, en[i].p.y, en[i].p.z, 6, T_ENEMY, i);
+  for (int i = 0; i < MAXEN; i++) if (en[i].on) test(en[i].p.x, en[i].p.y, en[i].p.z, 6, T_ENEMY, i);
   for (int i = 0; i < MAXBOLT; i++) if (bolts[i].on) test(bolts[i].p.x, bolts[i].p.y, bolts[i].p.z, 2.5f, T_BOLT, i);
   for (int i = 0; i < MAXTOW; i++) if (tow[i].on && tow[i].turret) test(tow[i].x, tow[i].h + 1.5f, tow[i].z + tow[i].hw, 3, T_TURRET, i);
-  if (state == S_CANYON && coreZ() < 280) test(coreX, coreY, coreZ(), CORE_R + 1, T_CORE, 0);
+  if (state == S_CANYON && coreZ() < 300) test(coreX, 0.5f, coreZ(), CORE_R + 1.5f, T_CORE, 0);
   return kind;
 }
 static void shoot() {
@@ -608,7 +662,7 @@ static void autoPilot() {
   if (!dodge) {   // aim: the core, else the nearest bolt, else the nearest fighter / turret
     V3 p = {0, 0, -1};
     float bz = 1e9f;
-    if (state == S_CANYON && coreZ() < 330) p = {coreX, coreY, coreZ()};
+    if (state == S_CANYON && coreZ() < 330) p = {coreX, 0.5f, coreZ()};
     else {
       for (auto &b : bolts) if (b.on && b.p.z > 20 && b.p.z < 200 && b.p.z < bz) { bz = b.p.z; p = b.p; }
       if (p.z < 0) {
@@ -689,7 +743,7 @@ static void gameStep() {
           } else e.fireCool = 20;
         }
       }
-      if (kills >= need && spaceEndT < 0) { spaceEndT = stateT; setBanner("FIGHTERS CLEARED", "APPROACHING THE BASTION", 260); }
+      if (kills >= need && spaceEndT < 0) { spaceEndT = stateT; setBanner("FIGHTERS CLEARED", "APPROACHING THE CITADEL", 260); }
       if (spaceEndT >= 0) {
         starSpeed = fminf(starSpeed + 0.04f, 7.0f);
         if (stateT - spaceEndT > STEP_HZ * 5 / 2) { whiteT = 16; startSurface(); }
@@ -743,11 +797,28 @@ static void gameStep() {
           t.fireCool = (int)((200 + xr() % 260) / diff);
         }
       }
-      if (state == S_CANYON && coreZ() < 22) {
+      // Hornets drop into the channel ahead of you
+      if (coreZ() > 700 && --chanSpawnT <= 0) {
+        chanSpawnT = (int)((STEP_HZ * 4 + xr() % (STEP_HZ * 3)) / diff);
+        int n = 0; for (auto &e : en) n += e.on;
+        if (n < min(3, 1 + wave / 2)) for (auto &e : en) if (!e.on) { spawnChanEnemy(e); break; }
+      }
+      for (auto &e : en) if (e.on) {
+        e.prev = e.p; e.t += 1;
+        if (e.enter > 0) e.enter = fmaxf(0, e.enter - 2.5f);
+        if (--e.life < 0 || coreZ() < 450) e.leave += 2;
+        enemyPos(e);
+        if (e.leave > 200) { e.on = false; continue; }
+        if (e.leave == 0 && e.enter == 0 && --e.fireCool <= 0) {
+          fireBolt(e.p, 1.3f * waveSpeed());
+          e.fireCool = (int)((140 + xr() % 160) / diff);
+        }
+      }
+      if (state == S_CANYON && coreZ() < 3) {
         state = scene = S_MISS; stateT = 0; worldSpeed = 0; starSpeed = 2.0f; camX = camY = 0;
         clearEntities();
-        setBanner("MISSED THE CORE", "COMING AROUND", 300);
-      } else if (coreZ() < 280) {   // the core pulses the status LED while it is in range
+        setBanner("MISSED THE VENT", "COMING AROUND", 300);
+      } else if (coreZ() < 300) {   // the vent pulses the status LED while it is in range
         const float k = 0.15f + 0.15f * sinf(gameT * 0.2f); flashLed(MAGENTA, k);
       }
       break;
@@ -771,16 +842,23 @@ static void gameStep() {
 static void drawWraith(const Enemy &e, Col c, float in) {
   drawModel(WRAITH_V, WRAITH_NV, WRAITH_E, WRAITH_NE, e.p, enemyRot(e), 1, c, in);
 }
-static void drawBolts() {
+static void drawBolts() {   // spinning snowflakes: six spokes, each with a pair of side branches
   for (auto &b : bolts) if (b.on && b.p.z > ZNEAR) {
     float sx, sy; project(b.p.x, b.p.y, b.p.z, sx, sy);
-    const float r = clampf(FOC * 2.2f / b.p.z, 1.5f, 28), in = b.p.z > 300 ? 0.7f : 1.2f;
+    const float r = clampf(FOC * 2.4f / b.p.z, 1.5f, 30), in = b.p.z > 300 ? 0.7f : 1.25f;
     for (int k = 0; k < 6; k++) {
-      const float a = b.spin + k * 1.0472f;
-      line2(sx, sy, sx + cosf(a) * r, sy + sinf(a) * r, ORANGE, in, r > 4);
+      const float a = b.spin + k * 1.0472f, c = cosf(a), sn = sinf(a);
+      line2(sx, sy, sx + c * r, sy + sn * r, k & 1 ? ORANGE : YELLOW, in, r > 4);
+      if (r > 3.5f) {
+        const float bx = sx + c * r * 0.55f, by = sy + sn * r * 0.55f, q = r * 0.35f;
+        for (int s2 = -1; s2 <= 1; s2 += 2) {
+          const float ab = a + s2 * 0.9f;
+          line2(bx, by, bx + cosf(ab) * q, by + sinf(ab) * q, ORANGE, in * 0.9f);
+        }
+      }
     }
-    if (r > 3) for (int k = 0; k < 6; k++) {
-      const float a0 = -b.spin + k * 1.0472f, a1 = a0 + 1.0472f, q = r * 0.45f;
+    if (r > 6) for (int k = 0; k < 6; k++) {
+      const float a0 = -b.spin * 1.5f + k * 1.0472f, a1 = a0 + 1.0472f, q = r * 0.25f;
       line2(sx + cosf(a0) * q, sy + sinf(a0) * q, sx + cosf(a1) * q, sy + sinf(a1) * q, RED, in);
     }
   }
@@ -799,7 +877,7 @@ static void drawTowers() {
 
 static void renderSpace() {
   drawStars3D();
-  // the Bastion grows as you clear the fighters
+  // the Citadel grows as you clear the fighters
   const float prog = fminf(1.0f, (float)kills / need), extra = spaceEndT >= 0 ? (stateT - spaceEndT) * 1.5f : 0;
   const float saveFar = zFar; zFar = 2500;
   drawBastion({0, 25, fmaxf(1150 - 550 * prog - extra, 200)}, 110, mmul(rotY(gameT * 0.003f), rotX(0.35f)), PURPLE, 0.8f);
@@ -820,7 +898,14 @@ static void renderSurface() {
 static void drawObstacle(const Obst &o) {
   const float W = CAN_W, H = CAN_H, z = o.z, pulse = 1.0f + 0.25f * sinf(gameT * 0.15f);
   switch (o.type) {
-    case O_BEAM:  box3(-W, o.a, z, W, o.a + 5, z + 3, RED, pulse, true); break;
+    case O_BEAM: {   // bridge: deck box with a zig-zag truss on its face
+      box3(-W, o.a, z, W, o.a + 5, z + 3, RED, pulse, true);
+      for (int i = 0; i < 8; i++) {
+        const float x0 = -W + i * (2 * W / 8), x1 = x0 + W / 8;
+        line3({x0, o.a, z}, {x1, o.a + 5, z}, ORANGE, 0.8f); line3({x1, o.a + 5, z}, {x0 + 2 * W / 8, o.a, z}, ORANGE, 0.8f);
+      }
+      break;
+    }
     case O_PYLON: box3(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true); break;
     case O_GATE: {
       const float x0 = o.a - GATE_X, x1 = o.a + GATE_X, y0 = o.b - GATE_Y, y1 = o.b + GATE_Y;
@@ -841,12 +926,13 @@ static void drawObstacle(const Obst &o) {
 }
 static void renderCanyon() {
   drawSky(DIMBLUE);
-  const float W = CAN_W, H = CAN_H, ez = coreZ(), zEnd = fminf(zFar, ez);
-  // long edges of the rift and the surface beyond its rims
+  const float W = CAN_W, H = CAN_H, ez = coreZ(), zEnd = zFar;
+  // long edges of the channel and the surface beyond its rims
   line3({-W, H, ZNEAR}, {-W, H, zEnd}, BLUE, 1.0f); line3({W, H, ZNEAR}, {W, H, zEnd}, BLUE, 1.0f);
   line3({-W, 0, ZNEAR}, {-W, 0, zEnd}, BLUE, 0.8f); line3({W, 0, ZNEAR}, {W, 0, zEnd}, BLUE, 0.8f);
   line3({-W, H / 2, ZNEAR}, {-W, H / 2, zEnd}, DIMBLUE, 0.6f); line3({W, H / 2, ZNEAR}, {W, H / 2, zEnd}, DIMBLUE, 0.6f);
   line3({-W - 30, H, ZNEAR}, {-W - 30, H, zEnd}, DIMBLUE, 0.6f); line3({W + 30, H, ZNEAR}, {W + 30, H, zEnd}, DIMBLUE, 0.6f);
+  line3({0, 0, ZNEAR}, {0, 0, zEnd}, DIMBLUE, 0.4f);
   for (int i = (int)ceilf((dist + ZNEAR) / RIB); ; i++) {
     const float z = i * RIB - dist;
     if (z > zEnd) break;
@@ -863,19 +949,22 @@ static void renderCanyon() {
       }
     }
   }
-  // end wall with the reactor core
-  if (ez < zFar) {
-    rectZ(-W, 0, W, H, ez, BLUE, 1.0f);
-    line3({-W, H / 2, ez}, {coreX - CORE_R * 1.6f, H / 2, ez}, DIMBLUE, 0.7f); line3({coreX + CORE_R * 1.6f, H / 2, ez}, {W, H / 2, ez}, DIMBLUE, 0.7f);
-    const float pulse = 1.0f + 0.4f * sinf(gameT * 0.2f), rot = gameT * 0.02f;
+  // the reactor vent: rotating hex rings set into the floor, with guide chevrons leading to it
+  if (ez < zFar && ez > ZNEAR) {
+    const float pulse = 1.0f + 0.4f * sinf(gameT * 0.2f), rot = gameT * 0.03f, y = 0.1f;
     for (int k = 0; k < 6; k++) {
       const float a0 = rot + k * 1.0472f, a1 = a0 + 1.0472f, b0 = -rot * 2 + k * 1.0472f, b1 = b0 + 1.0472f, r2 = CORE_R * 0.5f;
-      line3({coreX + cosf(a0) * CORE_R, coreY + sinf(a0) * CORE_R, ez}, {coreX + cosf(a1) * CORE_R, coreY + sinf(a1) * CORE_R, ez}, MAGENTA, pulse, true);
-      line3({coreX + cosf(b0) * r2, coreY + sinf(b0) * r2, ez}, {coreX + cosf(b1) * r2, coreY + sinf(b1) * r2, ez}, MAGENTA, pulse);
-      line3({coreX + cosf(b0) * r2, coreY + sinf(b0) * r2, ez}, {coreX + cosf(a0) * CORE_R, coreY + sinf(a0) * CORE_R, ez}, MAGENTA, 0.6f * pulse);
+      line3({coreX + cosf(a0) * CORE_R, y, ez + sinf(a0) * CORE_R}, {coreX + cosf(a1) * CORE_R, y, ez + sinf(a1) * CORE_R}, MAGENTA, pulse, true);
+      line3({coreX + cosf(b0) * r2, y, ez + sinf(b0) * r2}, {coreX + cosf(b1) * r2, y, ez + sinf(b1) * r2}, MAGENTA, pulse);
+      line3({coreX + cosf(b0) * r2, y, ez + sinf(b0) * r2}, {coreX + cosf(a0) * CORE_R, y, ez + sinf(a0) * CORE_R}, MAGENTA, 0.6f * pulse);
+    }
+    for (int c = 1; c <= 4; c++) {
+      const float cz = ez - c * 14 - fmodf(gameT * 0.5f, 14.0f);
+      line3({coreX - 4, y, cz - 3}, {coreX, y, cz + 2}, MAGENTA, 0.5f); line3({coreX, y, cz + 2}, {coreX + 4, y, cz - 3}, MAGENTA, 0.5f);
     }
   }
   for (auto &o : obs) if (o.on) drawObstacle(o);
+  for (auto &e : en) if (e.on) drawWraith(e, GREEN, 1.1f);
   drawTowers();
   drawBolts();
 }
@@ -883,16 +972,15 @@ static void renderBoom() {
   drawStars3D();
   const float t = stateT, fade = clampf(1 - t / 520, 0, 1), r = 70;
   const M3 R = rotY(gameT * 0.004f);
-  V3 v[12]; xformModel(ICO_V, 12, {0, 0, 240}, R, r, v);
-  for (int i = 0; i < 30; i++) {
-    const V3 a = v[ICO_E[i][0]], b = v[ICO_E[i][1]];
+  for (int i = 0; i < nGlobe; i++) {
+    const V3 a = mv(R, GLOBE[i][0][0] * r, GLOBE[i][0][1] * r, GLOBE[i][0][2] * r);
+    const V3 b = mv(R, GLOBE[i][1][0] * r, GLOBE[i][1][1] * r, GLOBE[i][1][2] * r);
     V3 m = {(a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2};
-    const V3 d = {m.x, m.y, m.z - 240};
-    const float dl = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z) + 1e-3f, push = t * (0.35f + 0.08f * (i % 5)) / dl;
-    m = {m.x + d.x * push, m.y + d.y * push, m.z + d.z * push};
+    const float dl = sqrtf(m.x * m.x + m.y * m.y + m.z * m.z) + 1e-3f, push = t * (0.35f + 0.08f * (i % 5)) / dl;
+    m = {m.x * (1 + push), m.y * (1 + push), 240 + m.z * (1 + push)};
     const float s = 0.5f * fmaxf(0.1f, 1 - t / 700), sp = t * 0.01f * ((i & 1) ? 1 : -1);
     const float hx = (b.x - a.x) * s, hy = (b.y - a.y) * s, hz = (b.z - a.z) * s;
-    const float cs = cosf(sp), sn = sinf(sp);   // tumble each edge around the view axis
+    const float cs = cosf(sp), sn = sinf(sp);   // tumble each piece around the view axis
     const float rx = hx * cs - hy * sn, ry = hx * sn + hy * cs;
     line3({m.x - rx, m.y - ry, m.z - hz}, {m.x + rx, m.y + ry, m.z + hz}, (i % 3) ? PURPLE : ORANGE, 1.3f * fade);
   }
@@ -907,16 +995,16 @@ static void renderBoom() {
       prev = w;
     }
   }
-  vtextC(CX0, 18, "BASTION DESTROYED", 2, YELLOW, 1.2f, true);
+  vtextC(CX0, 14, "CITADEL DESTROYED", 2, YELLOW, 1.2f, true);
   if (stateT > 90) {
     char buf[28]; snprintf(buf, sizeof buf, "BONUS %d", bonus);
-    vtextC(CX0, 104, buf, 2, CYAN, 1.2f, true);
+    vtextC(CX0, 80, buf, 2, CYAN, 1.2f, true);
   }
-  if (stateT > 200) vtextC(CX0, 124, "SHIELD RESTORED", 1, GREEN, 1.2f);
+  if (stateT > 200) vtextC(CX0, 96, "SHIELD RESTORED", 1, GREEN, 1.2f);
 }
 static void renderTitle() {
   drawStars3D();
-  drawBastion({0, -8, 150}, 34, mmul(rotY(gameT * 0.006f), rotX(0.45f)), PURPLE, 1.0f);
+  drawBastion({0, -6, 150}, 30, mmul(rotY(gameT * 0.006f), rotX(0.35f)), PURPLE, 1.0f);
   // a fighter circling the fortress
   Enemy e = {}; const float a = gameT * 0.012f;
   e.p = {cosf(a) * 75, -8 + sinf(a * 1.7f) * 12, 150 + sinf(a) * 75};
@@ -924,10 +1012,10 @@ static void renderTitle() {
   drawWraith(e, GREEN, 1.0f);
   const float hue = 0.5f + 0.5f * sinf(gameT * 0.03f);
   const Col tc = {(uint8_t)(60 + 120 * hue), (uint8_t)(200 - 40 * hue), 255};
-  vtextC(CX0, 8, "STAR RIFT", 4, tc, 1.3f, true);
+  vtextC(CX0, 8, "RIFT RUNNER", 3, tc, 1.3f, true);
   char buf[24]; snprintf(buf, sizeof buf, "HIGH %06d", hiScore);
-  vtextC(CX0, 98, buf, 1, YELLOW, 1.2f);
-  if ((gameT / 40) & 1) vtextC(CX0, 110, "PRESS FIRE", 2, WHITE, 1.1f);
+  vtextC(CX0, 96, buf, 1, YELLOW, 1.2f);
+  if ((gameT / 40) & 1) vtextC(CX0, 108, "PRESS FIRE", 2, WHITE, 1.1f);
   vtextC(CX0, 126, "TILT TO FLY", 1, CYAN, 1.0f);
 }
 
@@ -941,31 +1029,85 @@ static void drawCrosshair() {
 }
 static void drawLasers() {
   if (!laserT) return;
-  const float k = 1 - laserT / 10.0f, a = 0.5f + laserT / 10.0f;   // beams shrink towards the target
-  const float lx = 4 + (laserX - 4) * k, ly = SH - 1 + (laserY - SH + 1) * k;
-  const float rx = SW - 5 + (laserX - SW + 5) * k;
-  line2(lx, ly, laserX, laserY, LASER, a, true);
-  line2(rx, ly, laserX, laserY, LASER, a, true);
+  const float k = 1 - laserT / 10.0f, a = 0.5f + laserT / 10.0f;   // bolts of light run up to the target
+  const float ox[2] = {44, SW - 45}, oy = 104;
+  for (int i = 0; i < 2; i++) {
+    const float x0 = ox[i] + (laserX - ox[i]) * k, y0 = oy + (laserY - oy) * k;
+    const float x1 = ox[i] + (laserX - ox[i]) * fminf(1, k + 0.35f), y1 = oy + (laserY - oy) * fminf(1, k + 0.35f);
+    line2(x0, y0, x1, y1, LASER, a + 0.3f, true);
+  }
+}
+// ---- cockpit: canopy pillars, a dashboard that masks the bottom, instruments on it ----
+#define DASH_Y 104          // top of the dashboard (centre section)
+#define DASH_SIDE 112       // where the dashboard meets the screen edges
+#define DASH_X 46           // where the slanted sides meet the flat top
+static const Col FRAME = {90, 115, 160}, FRAME2 = {50, 65, 100};
+static void drawCockpit() {
+  // mask: the dashboard is solid, the world doesn't show through it
+  for (int y = DASH_Y; y < SH; y++) {
+    int x0 = 0, x1 = SW;
+    if (y < DASH_SIDE) { const int w = DASH_X * (DASH_SIDE - y) / (DASH_SIDE - DASH_Y); x0 = w; x1 = SW - w; }
+    memset(fb + y * SW + x0, 0, (x1 - x0) * 2);
+  }
+  // dashboard outline + inner bevel
+  line2(0, DASH_SIDE, DASH_X, DASH_Y, FRAME, 1.2f); line2(DASH_X, DASH_Y, SW - 1 - DASH_X, DASH_Y, FRAME, 1.2f);
+  line2(SW - 1 - DASH_X, DASH_Y, SW - 1, DASH_SIDE, FRAME, 1.2f);
+  line2(0, DASH_SIDE + 3, DASH_X + 2, DASH_Y + 3, FRAME2, 1.0f); line2(DASH_X + 2, DASH_Y + 3, SW - 3 - DASH_X, DASH_Y + 3, FRAME2, 1.0f);
+  line2(SW - 3 - DASH_X, DASH_Y + 3, SW - 1, DASH_SIDE + 3, FRAME2, 1.0f);
+  // canopy pillars rising from the dashboard corners to the top of the screen
+  line2(0, 58, 30, 0, FRAME, 1.1f); line2(0, 70, 38, 0, FRAME2, 1.0f);
+  line2(SW - 1, 58, SW - 31, 0, FRAME, 1.1f); line2(SW - 1, 70, SW - 39, 0, FRAME2, 1.0f);
+  line2(0, 58, 0, DASH_SIDE, FRAME2, 0.8f); line2(SW - 1, 58, SW - 1, DASH_SIDE, FRAME2, 0.8f);
+  for (int i = 0; i < 3; i++) {   // rivets along the pillars
+    const float t = 0.2f + i * 0.3f;
+    addPix((int)(4 + 30 * (1 - t) * 0.0f + 34 * t - 0), (int)(64 - 64 * t), 120, 140, 180);
+    addPix((int)(SW - 1 - 34 * t), (int)(64 - 64 * t), 120, 140, 180);
+  }
+  // instrument panel dividers
+  line2(84, DASH_Y + 3, 84, SH - 1, FRAME2, 1.0f); line2(SW - 85, DASH_Y + 3, SW - 85, SH - 1, FRAME2, 1.0f);
+}
+static void drawRadar() {   // top-down scope: you at the bottom centre, contacts ahead
+  const float cx = CX0, by = SH - 3, w = 30, h = 24;
+  line2(cx - w, by, cx + w, by, FRAME2, 0.8f);
+  line2(cx, by, cx - w, by - h, FRAME2, 0.6f); line2(cx, by, cx + w, by - h, FRAME2, 0.6f);
+  const float sweep = fmodf(gameT * 0.03f, 2.0f) - 1;
+  line2(cx, by, cx + sweep * w, by - h, GREEN, 0.5f);
+  auto blip = [&](float x, float z, Col c) {
+    if (z < 0 || z > 420) return;
+    const float px = cx + clampf((x - camX) / 90, -1, 1) * w * (0.3f + 0.7f * z / 420), py = by - z / 420 * h;
+    addPix((int)px, (int)py, c.r, c.g, c.b); addPix((int)px + 1, (int)py, c.r, c.g, c.b);
+  };
+  for (auto &e : en) if (e.on) blip(e.p.x, e.p.z, GREEN);
+  for (auto &b : bolts) if (b.on) blip(b.p.x, b.p.z, ORANGE);
+  for (auto &t : tow) if (t.on && t.turret) blip(t.x, t.z, YELLOW);
+  for (auto &o : obs) if (o.on) blip(o.type == O_PYLON ? o.a : 0, o.z, RED);
+  if (scene == S_CANYON) blip(coreX, coreZ(), MAGENTA);
 }
 static void drawHud() {
   char buf[24];
-  snprintf(buf, sizeof buf, "%06d", score % 1000000); vtext(3, 3, buf, 1, GREEN, 1.2f);
+  drawCockpit();
+  drawRadar();
+  // left panel: shields
   const bool low = shields <= 2;
+  vtext(6, 117, "SHIELD", 1, FRAME, 1.3f);
   for (int i = 0; i < MAX_SHIELDS; i++) {
-    const float x = SW - 5 - (MAX_SHIELDS - 1 - i) * 5;
+    const float x = 6 + i * 5;
     if (i < shields) {
       const Col c = low ? RED : GREEN; const float in = low && ((gameT / 15) & 1) ? 0.4f : 1.2f;
-      line2(x, 3, x, 9, c, in); line2(x + 1, 3, x + 1, 9, c, in);
-    } else addPix((int)x, 9, 60, 60, 60);
+      line2(x, 126, x, 131, c, in); line2(x + 1, 126, x + 1, 131, c, in);
+    } else addPix((int)x, 131, 60, 60, 60);
   }
+  // right panel: score + wave
+  snprintf(buf, sizeof buf, "%06d", score % 1000000); vtext(SW - 44, 117, buf, 1, GREEN, 1.2f);
+  snprintf(buf, sizeof buf, "WAVE %d", wave); vtext(SW - 44, 126, buf, 1, FRAME, 1.3f);
+  // phase readout at the top
   if (scene == S_SPACE) { snprintf(buf, sizeof buf, "TARGETS %d", max(0, need - kills)); vtextC(CX0, 3, buf, 1, CYAN, 1.0f); }
-  else if (scene == S_SURFACE) { snprintf(buf, sizeof buf, "WAVE %d", wave); vtextC(CX0, 3, buf, 1, CYAN, 1.0f); }
+  else if (scene == S_SURFACE) vtextC(CX0, 3, "SURFACE", 1, CYAN, 1.0f);
   else if (scene == S_CANYON) {
-    const float p = clampf(dist / phaseLen, 0, 1);
-    line2(90, 6, 150, 6, DIMBLUE, 1.0f);
-    line2(90 + 60 * p, 3, 90 + 60 * p, 9, CYAN, 1.3f);
-    addPix(150, 5, 255, 60, 220); addPix(150, 6, 255, 60, 220); addPix(150, 7, 255, 60, 220);
-    if (coreZ() < 280 && ((gameT / 12) & 1)) vtextC(CX0, 124, "FIRE", 1, MAGENTA, 1.3f, true);
+    const int rng = max(0, (int)coreZ());
+    snprintf(buf, sizeof buf, "RANGE %04d", rng);
+    vtextC(CX0, 3, buf, 1, rng < 300 ? MAGENTA : CYAN, rng < 300 ? 1.4f : 1.0f, rng < 300);
+    if (rng < 300 && ((gameT / 12) & 1)) vtextC(CX0, 94, "FIRE", 1, MAGENTA, 1.3f, true);
   }
 }
 
@@ -988,8 +1130,10 @@ static void render() {
       break;
   }
   drawEffects();
-  if (state == S_SPACE || state == S_SURFACE || state == S_CANYON) { drawLasers(); drawCrosshair(); }
+  const bool playing = state == S_SPACE || state == S_SURFACE || state == S_CANYON;
+  if (playing) drawCrosshair();
   if (state != S_TITLE) drawHud();
+  if (playing) drawLasers();
   if (bannerT > 0) {
     const float a = fminf(1.0f, bannerT / 30.0f);
     vtextC(CX0, 40, banner1, 2, WHITE, 1.2f * a, true);
@@ -1007,7 +1151,7 @@ static void render() {
       line2(i, i, i, SH - 1 - i, RED, a); line2(SW - 1 - i, i, SW - 1 - i, SH - 1 - i, RED, a);
     }
   }
-  if (autoplay) vtext(3, SH - 9, "AUTO", 1, YELLOW, 1.0f);
+  if (autoplay) vtext(SW - 28, 3, "AUTO", 1, YELLOW, 1.0f);
 }
 
 // ---------------- LCD (raw SPI + DMA) ----------------
@@ -1211,19 +1355,20 @@ void setup() {
   prefs.end();
   for (int i = 0; i < 3; i++) { ex[i] = -ex[i]; ey[i] = -ey[i]; }   // our screen is rotated 180 degrees
   ez[0] = ex[1] * ey[2] - ex[2] * ey[1]; ez[1] = ex[2] * ey[0] - ex[0] * ey[2]; ez[2] = ex[0] * ey[1] - ex[1] * ey[0];
-  prefs.begin("starrift", false);
+  prefs.begin("riftrun", false);
   hiScore = prefs.getInt("hi", 0);
   rollZero = prefs.getFloat("zr", 0); pitchZero = prefs.getFloat("zp", 30);
   invX = prefs.getBool("ix", false); invY = prefs.getBool("iy", false);
 
   rngState ^= esp_random();
   buildIco();
+  buildGlobe();
   initStars();
   lcdInit();
 
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
   const bool ok = imuInit();
-  Serial.printf("STAR RIFT. QMI8658 %s (addr 0x%02X), external FIRE on GPIO %d: %s\n",
+  Serial.printf("RIFT RUNNER. QMI8658 %s (addr 0x%02X), external FIRE on GPIO %d: %s\n",
                 ok ? "OK" : "NOT FOUND", imuAddr, PIN_FIRE_EXT, extFireOk ? "enabled" : "off");
   xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 6, nullptr, 0);
   esp_task_wdt_init(3, true);
