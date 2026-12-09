@@ -1,0 +1,1296 @@
+// STAR RIFT - a first-person vector-graphics space shooter for the TENSTAR TS-ESP32-S3 (1.14"
+// ST7789 240x135 + QMI8658C IMU). Hold the board like a handheld console (USB on the left) and
+// tilt it to fly: bank left/right to slide sideways, tip the top edge away to dive and towards
+// you to climb. The crosshair and your ship follow the tilt angle directly.
+//
+// Each wave has three phases:
+//   1. SPACE   - shoot down the swooping fighters (and their plasma bolts)
+//   2. SURFACE - skim the fortress surface, dodge the towers, shoot the turrets on top
+//   3. RIFT    - fly down a narrow canyon dodging beams, pylons and gates, then shoot the reactor
+//                core in the end wall. Miss it and you come around for another run.
+//
+//  * Core 1 (loop): game logic at a fixed 120 steps/s, rendering at 60 fps into a double-buffered
+//    framebuffer that is streamed to the LCD by SPI DMA while the next frame is drawn
+//  * Core 0: IMU task, 500 Hz accelerometer reads -> roll + pitch -> One-Euro filters
+//  * Graphics: everything is anti-aliased lines added onto black (saturating), like a vector CRT
+//
+// FIRE: BOOT button, or an optional pushbutton from PIN_FIRE_EXT to GND. Hold to auto-fire.
+//   Starting a game makes the way you are holding the board the centre position.
+// Serial (115200): p = print tilt, z = zero tilt, x / y = invert roll / pitch, a = autoplay,
+//   b = FIRE press, n = skip phase, S = dump a screenshot ("FRAME\n" + 240*135 big-endian RGB565)
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
+#include "esp_heap_caps.h"
+#include "esp_task_wdt.h"
+
+// ---------------- Board pins (Adafruit Feather ESP32-S3 TFT compatible) ----------------
+#define PIN_MOSI   35
+#define PIN_SCLK   36
+#define PIN_CS     7
+#define PIN_DC     39
+#define PIN_RST    40
+#define PIN_BL     45
+#define PIN_PWR    21   // TFT + I2C power enable (active high)
+#define PIN_SDA    42
+#define PIN_SCL    41
+#define PIN_PIXEL  33
+#define PIN_BOOT   0
+#ifndef PIN_FIRE_EXT
+#define PIN_FIRE_EXT 5  // optional external FIRE button to GND (internal pull-up); -1 = none
+#endif
+
+#define SPI_HZ     80000000
+#define LCD_MADCTL 0x60  // landscape, rotated 180 degrees: USB connector on the left
+#define X_OFF      40
+#define Y_OFF      52
+#define SW  240
+#define SH  135
+#define CX0 120.0f       // screen centre / vanishing point
+#define CY0 67.0f
+
+// ---------------- Tuning ----------------
+#define STEP_HZ     120        // game steps per second (2 per rendered frame)
+#define FRAME_US    16667      // 60 fps
+#define TILT_FULL   14.0f      // degrees of tilt for full deflection (both axes)
+#define EURO_MINCUT 1.0f       // One-Euro filter: smoothing when still (Hz)
+#define EURO_BETA   0.04f      //   ...and how quickly it opens up when you tilt fast
+#define EURO_DCUT   1.0f
+#define START_SHIELDS 6
+#define MAX_SHIELDS 8
+#define FIRE_COOL   14         // steps between shots (holding FIRE auto-repeats)
+#define FOC         110.0f     // focal length in pixels
+#define ZNEAR       1.5f
+#define CRX         95.0f      // crosshair travel from the centre at full tilt (px)
+#define CRY         52.0f
+#define SHIP_R      1.8f       // ship collision half-size
+#define CAN_W       26.0f      // rift half-width
+#define CAN_H       44.0f      // rift depth
+#define RIB         30.0f      // spacing of the rift's wall ribs
+#define GATE_X      9.0f       // half-size of a gate opening
+#define GATE_Y      8.0f
+#define CORE_R      5.0f
+
+struct Col { uint8_t r, g, b; };
+static const Col WHITE = {255, 255, 255}, CYAN = {60, 220, 255}, GREEN = {70, 255, 120}, RED = {255, 50, 40},
+                 ORANGE = {255, 140, 30}, YELLOW = {255, 230, 60}, BLUE = {70, 120, 255}, DIMBLUE = {35, 60, 150},
+                 PURPLE = {170, 90, 255}, MAGENTA = {255, 60, 220}, GRIDG = {30, 170, 70}, LASER = {160, 255, 90},
+                 STARC = {200, 210, 255};
+
+static inline float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
+static uint32_t rngState = 0x9E3779B9;
+static inline uint32_t xr() { uint32_t x = rngState; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return rngState = x; }
+static inline float frand() { return (xr() & 0xFFFFFF) * (1.0f / 16777216.0f); }
+static inline float srand1() { return frand() * 2 - 1; }
+
+// ---------------- Framebuffer: additive anti-aliased lines ----------------
+static uint16_t *fb;   // current back buffer (native RGB565, byte-swapped just before sending)
+
+static inline void addPix(int x, int y, int r, int g, int b) {   // channels 0..255 (more saturates)
+  if ((unsigned)x >= SW || (unsigned)y >= SH) return;
+  uint16_t *p = fb + y * SW + x; const uint16_t v = *p;
+  const int R = (v >> 11) + ((r + 4) >> 3), G = ((v >> 5) & 63) + ((g + 2) >> 2), B = (v & 31) + ((b + 4) >> 3);
+  *p = ((R > 31 ? 31 : R) << 11) | ((G > 63 ? 63 : G) << 5) | (B > 31 ? 31 : B);
+}
+static inline void plotW(int x, int y, int w, int R, int G, int B) { if (w > 0) addPix(x, y, (R * w) >> 8, (G * w) >> 8, (B * w) >> 8); }
+
+// Xiaolin Wu line, pixel centres at integer coordinates. glow adds a soft 1px halo.
+static void __attribute__((noinline)) wuRaw(float x0, float y0, float x1, float y1, Col c, float a, bool glow) {
+  const bool steep = fabsf(y1 - y0) > fabsf(x1 - x0);
+  if (steep) { float t = x0; x0 = y0; y0 = t; t = x1; x1 = y1; y1 = t; }
+  if (x0 > x1) { float t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
+  const float dx = x1 - x0, grad = dx < 1e-4f ? 0.0f : (y1 - y0) / dx;
+  const int R = (int)(c.r * a), G = (int)(c.g * a), B = (int)(c.b * a);
+  const int xs = (int)floorf(x0 + 0.5f), xe = (int)floorf(x1 + 0.5f);
+  float y = y0 + grad * (xs - x0);
+  for (int x = xs; x <= xe; x++, y += grad) {
+    const int yi = (int)floorf(y), f = (int)((y - yi) * 256.0f), f1 = 256 - f;
+    if (steep) {
+      plotW(yi, x, f1, R, G, B); plotW(yi + 1, x, f, R, G, B);
+      if (glow) { plotW(yi - 1, x, f1 >> 2, R, G, B); plotW(yi + 2, x, f >> 2, R, G, B); }
+    } else {
+      plotW(x, yi, f1, R, G, B); plotW(x, yi + 1, f, R, G, B);
+      if (glow) { plotW(x, yi - 1, f1 >> 2, R, G, B); plotW(x, yi + 2, f >> 2, R, G, B); }
+    }
+  }
+}
+// Liang-Barsky clip to the screen (plus a margin), then draw
+static void __attribute__((noinline)) line2(float x0, float y0, float x1, float y1, Col c, float a, bool glow = false) {
+  if (a < 0.02f) return;
+  const float dx = x1 - x0, dy = y1 - y0;
+  const float p[4] = {-dx, dx, -dy, dy}, q[4] = {x0 + 3, SW + 2 - x0, y0 + 3, SH + 2 - y0};
+  float t0 = 0, t1 = 1;
+  for (int i = 0; i < 4; i++) {
+    if (p[i] == 0) { if (q[i] < 0) return; continue; }
+    const float t = q[i] / p[i];
+    if (p[i] < 0) { if (t > t1) return; if (t > t0) t0 = t; }
+    else { if (t < t0) return; if (t < t1) t1 = t; }
+  }
+  wuRaw(x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, c, a, glow);
+}
+
+// ---------------- Vector stroke font (4x6 grid, strokes of "xy" points, space = pen up) ----------------
+static const char VF_CHARS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-:.!+?/";
+static const char *const VF[] = {
+  "103041453616050110 4105", "112026 1636", "01103041420646", "01103041423313 334445361605",
+  "300444 3236", "4000023243453606", "30100105163645443303", "004026",
+  "13020110304142331304051636454433", "43130201103041453616",
+  "0602204246 0343", "06003041423303 3344453606", "4130100105163645", "00304145360600",
+  "40000646 0333", "400006 0333", "41301001051636454323", "0006 4046 0343", "1030 2026 1636",
+  "4045361605", "0006 400346", "000646", "0600234046", "06004640", "103041453616050110",
+  "06003041423303", "103041453616050110 2446", "06003041423303 3346", "413010010213334445361605",
+  "0040 2026", "000516364540", "002640", "0016233640", "0046 4006", "002340 2326", "00400646",
+  "0343", "2122 2425", "2526", "2024 2526", "2125 0343", "0110304142332324 2526", "4006",
+};
+static float textW(const char *s, float sc) { return ((int)strlen(s) * 6 - 2) * sc; }
+static void __attribute__((noinline, optimize("O1"))) vtext(float x, float y, const char *s, float sc, Col c, float a, bool glow = false) {
+  for (; *s; s++, x += 6 * sc) {
+    char ch = *s; if (ch >= 'a' && ch <= 'z') ch -= 32;
+    if (ch == ' ') continue;
+    const char *hit = strchr(VF_CHARS, ch); if (!hit) continue;
+    const char *g = VF[hit - VF_CHARS];
+    float lx = 0, ly = 0; bool pen = false;
+    while (*g) {
+      if (*g == ' ') { pen = false; g++; continue; }
+      const int gx = g[0] - '0', gy = g[1] - '0';
+      const float px = x + (float)gx * sc, py = y + (float)gy * sc;
+      if (pen) line2(lx, ly, px, py, c, a, glow);
+      lx = px; ly = py; pen = true; g += 2;
+    }
+  }
+}
+static void vtextC(float cx, float y, const char *s, float sc, Col c, float a, bool glow = false) {
+  vtext(roundf(cx - textW(s, sc) / 2), y, s, sc, c, a, glow);
+}
+
+// ---------------- 3D ----------------
+struct V3 { float x, y, z; };
+struct M3 { float a[9]; };
+static M3 mmul(const M3 &A, const M3 &B) {
+  M3 r;
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++)
+    r.a[i * 3 + j] = A.a[i * 3] * B.a[j] + A.a[i * 3 + 1] * B.a[3 + j] + A.a[i * 3 + 2] * B.a[6 + j];
+  return r;
+}
+static M3 rotY(float t) { const float c = cosf(t), s = sinf(t); return {{c, 0, s, 0, 1, 0, -s, 0, c}}; }
+static M3 rotX(float t) { const float c = cosf(t), s = sinf(t); return {{1, 0, 0, 0, c, -s, 0, s, c}}; }
+static M3 rotZ(float t) { const float c = cosf(t), s = sinf(t); return {{c, -s, 0, s, c, 0, 0, 0, 1}}; }
+static inline V3 mv(const M3 &m, float x, float y, float z) {
+  return {m.a[0] * x + m.a[1] * y + m.a[2] * z, m.a[3] * x + m.a[4] * y + m.a[5] * z, m.a[6] * x + m.a[7] * y + m.a[8] * z};
+}
+
+// camera: at (camX, camY, 0) looking down +z; world z is the distance ahead
+static float camX = 0, camY = 0, bankA = 0, bankC = 1, bankS = 0, shakeX = 0, shakeY = 0, zFar = 420;
+
+static inline void project(float x, float y, float z, float &sx, float &sy) {
+  const float px = FOC * (x - camX) / z, py = -FOC * (y - camY) / z;
+  sx = CX0 + px * bankC - py * bankS + shakeX;
+  sy = CY0 + px * bankS + py * bankC + shakeY;
+}
+static void line3(V3 a, V3 b, Col c, float in, bool glow = false) {
+  if (a.z < ZNEAR && b.z < ZNEAR) return;
+  if (a.z > zFar && b.z > zFar) return;
+  if (a.z < ZNEAR) { const float t = (ZNEAR - a.z) / (b.z - a.z); a = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, ZNEAR}; }
+  else if (b.z < ZNEAR) { const float t = (ZNEAR - b.z) / (a.z - b.z); b = {b.x + (a.x - b.x) * t, b.y + (a.y - b.y) * t, ZNEAR}; }
+  const float d = (a.z + b.z) * 0.5f / zFar;          // depth cue: distant lines are dimmer
+  in *= d > 0.75f ? (1 - d) * 2.2f : 1 - d * 0.6f;
+  if (in < 0.03f) return;
+  float x0, y0, x1, y1;
+  project(a.x, a.y, a.z, x0, y0); project(b.x, b.y, b.z, x1, y1);
+  line2(x0, y0, x1, y1, c, in, glow);
+}
+static void box3(float x0, float y0, float z0, float x1, float y1, float z1, Col c, float in, bool glow = false) {
+  static const uint8_t E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  V3 p[8];
+  for (int i = 0; i < 8; i++) p[i] = {(i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0};
+  for (auto &e : E) line3(p[e[0]], p[e[1]], c, in, glow);
+}
+static void rectZ(float x0, float y0, float x1, float y1, float z, Col c, float in, bool glow = false) {
+  line3({x0, y0, z}, {x1, y0, z}, c, in, glow); line3({x1, y0, z}, {x1, y1, z}, c, in, glow);
+  line3({x1, y1, z}, {x0, y1, z}, c, in, glow); line3({x0, y1, z}, {x0, y0, z}, c, in, glow);
+}
+
+// ---------------- Models ----------------
+// Wraith fighter: a swept arrowhead with a dorsal fin, nose along +z
+static const float WRAITH_V[][3] = {{0, 0, 6}, {-2, 0, 0}, {2, 0, 0}, {0, 1.5f, 0}, {0, -1.5f, 0}, {0, 0, -3},
+                                    {-7, -2, -4}, {7, -2, -4}, {0, 4, -4}};
+static const uint8_t WRAITH_E[][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 3}, {3, 2}, {2, 4}, {4, 1}, {1, 5}, {2, 5},
+                                      {3, 5}, {4, 5}, {1, 6}, {6, 5}, {2, 7}, {7, 5}, {3, 8}, {8, 5}};
+#define WRAITH_NV 9
+#define WRAITH_NE 18
+// the Bastion: an icosahedron (built at startup) with an orbital ring
+static float ICO_V[12][3];
+static uint8_t ICO_E[30][2];
+
+static void buildIco() {
+  const float p = 1.618034f, k = 1.0f / sqrtf(1 + p * p);
+  int n = 0;
+  for (int i = 0; i < 4; i++) {
+    const float a = (i & 1) ? -1 : 1, b = (i & 2) ? -p : p;
+    const float v[3][3] = {{0, a, b}, {a, b, 0}, {b, 0, a}};
+    for (auto &q : v) { ICO_V[n][0] = q[0] * k; ICO_V[n][1] = q[1] * k; ICO_V[n][2] = q[2] * k; n++; }
+  }
+  int m = 0;
+  for (int i = 0; i < 12; i++)
+    for (int j = i + 1; j < 12; j++) {
+      const float dx = ICO_V[i][0] - ICO_V[j][0], dy = ICO_V[i][1] - ICO_V[j][1], dz = ICO_V[i][2] - ICO_V[j][2];
+      if (fabsf(dx * dx + dy * dy + dz * dz - 4 * k * k) < 0.05f && m < 30) { ICO_E[m][0] = i; ICO_E[m][1] = j; m++; }
+    }
+}
+
+static void xformModel(const float (*v)[3], int nv, V3 pos, const M3 &R, float s, V3 *out) {
+  for (int i = 0; i < nv; i++) { const V3 r = mv(R, v[i][0] * s, v[i][1] * s, v[i][2] * s); out[i] = {pos.x + r.x, pos.y + r.y, pos.z + r.z}; }
+}
+static void drawModel(const float (*v)[3], int nv, const uint8_t (*e)[2], int ne, V3 pos, const M3 &R, float s, Col c, float in, bool glow = false) {
+  V3 t[16]; xformModel(v, nv, pos, R, s, t);
+  for (int i = 0; i < ne; i++) line3(t[e[i][0]], t[e[i][1]], c, in, glow);
+}
+static void drawBastion(V3 pos, float r, const M3 &R, Col c, float in) {
+  drawModel(ICO_V, 12, ICO_E, 30, pos, R, r, c, in);
+  V3 prev = {0, 0, 0};
+  for (int i = 0; i <= 24; i++) {
+    const float a = i * 6.2832f / 24;
+    const V3 q = mv(R, cosf(a) * r * 1.55f, 0, sinf(a) * r * 1.55f), w = {pos.x + q.x, pos.y + q.y, pos.z + q.z};
+    if (i) line3(prev, w, c, in * 0.8f);
+    prev = w;
+  }
+}
+
+// ---------------- Effects: line debris and sparks ----------------
+struct Deb { V3 p, h, v, w; float len; Col c; int16_t life, life0; };
+#define MAXDEB 120
+static Deb deb[MAXDEB];
+static int debNext = 0;
+struct Spark { V3 p, v; Col c; uint8_t life; };
+#define MAXSPK 180
+static Spark spk[MAXSPK];
+static int spkNext = 0;
+static uint32_t gameT = 0;     // steps since boot (animations)
+static float worldSpeed = 0;   // how fast the world streams towards the camera (units/step)
+
+static void addDeb(V3 a, V3 b, V3 ctr, float spd, Col c) {
+  Deb &d = deb[debNext]; debNext = (debNext + 1) % MAXDEB;
+  d.p = {(a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2};
+  d.h = {(b.x - a.x) / 2, (b.y - a.y) / 2, (b.z - a.z) / 2};
+  d.len = sqrtf(d.h.x * d.h.x + d.h.y * d.h.y + d.h.z * d.h.z) + 1e-3f;
+  V3 o = {d.p.x - ctr.x, d.p.y - ctr.y, d.p.z - ctr.z};
+  const float ol = sqrtf(o.x * o.x + o.y * o.y + o.z * o.z) + 0.5f;
+  const float k = spd * (0.5f + frand()) / ol;
+  d.v = {o.x * k + srand1() * spd * 0.5f, o.y * k + srand1() * spd * 0.5f, o.z * k + srand1() * spd * 0.5f};
+  d.w = {srand1() * 0.15f, srand1() * 0.15f, srand1() * 0.15f};
+  d.c = c; d.life = d.life0 = 70 + (xr() % 40);
+}
+static void sparks(V3 c, Col col, int n, float spd) {
+  for (int i = 0; i < n; i++) {
+    Spark &s = spk[spkNext]; spkNext = (spkNext + 1) % MAXSPK;
+    V3 d = {srand1(), srand1(), srand1()};
+    const float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z) + 1e-3f, v = spd * (0.3f + frand()) / l;
+    s.p = c; s.v = {d.x * v, d.y * v, d.z * v}; s.c = col; s.life = 30 + (xr() & 31);
+  }
+}
+static void explodeModel(const float (*v)[3], int nv, const uint8_t (*e)[2], int ne, V3 pos, const M3 &R, float s, Col c) {
+  V3 t[16]; xformModel(v, nv, pos, R, s, t);
+  for (int i = 0; i < ne; i++) addDeb(t[e[i][0]], t[e[i][1]], pos, 0.45f, c);
+}
+static void explodeBox(float x0, float y0, float z0, float x1, float y1, float z1, Col c) {
+  static const uint8_t E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  V3 p[8];
+  for (int i = 0; i < 8; i++) p[i] = {(i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0};
+  const V3 ctr = {(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2};
+  for (auto &e : E) addDeb(p[e[0]], p[e[1]], ctr, 0.4f, c);
+}
+static void stepEffects() {
+  for (auto &d : deb) if (d.life > 0) {
+    d.life--;
+    d.p.x += d.v.x; d.p.y += d.v.y; d.p.z += d.v.z - worldSpeed;
+    d.v.x *= 0.985f; d.v.y *= 0.985f; d.v.z *= 0.985f;
+    const V3 h = d.h, w = d.w;   // spin: h += w x h, then restore the length
+    d.h = {h.x + w.y * h.z - w.z * h.y, h.y + w.z * h.x - w.x * h.z, h.z + w.x * h.y - w.y * h.x};
+    const float l = sqrtf(d.h.x * d.h.x + d.h.y * d.h.y + d.h.z * d.h.z) + 1e-4f, k = d.len / l;
+    d.h.x *= k; d.h.y *= k; d.h.z *= k;
+  }
+  for (auto &s : spk) if (s.life) { s.life--; s.p.x += s.v.x; s.p.y += s.v.y; s.p.z += s.v.z - worldSpeed; s.v.y -= 0.004f; }
+}
+static void drawEffects() {
+  for (auto &d : deb) if (d.life > 0)
+    line3({d.p.x - d.h.x, d.p.y - d.h.y, d.p.z - d.h.z}, {d.p.x + d.h.x, d.p.y + d.h.y, d.p.z + d.h.z}, d.c, 1.3f * d.life / d.life0);
+  for (auto &s : spk) if (s.life && s.p.z > ZNEAR && s.p.z < zFar) {
+    float sx, sy; project(s.p.x, s.p.y, s.p.z, sx, sy);
+    const float k = s.life / 40.0f;
+    const int r = s.c.r * k + 60 * k, g = s.c.g * k + 60 * k, b = s.c.b * k + 40 * k, x = (int)sx, y = (int)sy;
+    addPix(x, y, r, g, b);
+    if (s.p.z < 40) { addPix(x + 1, y, r, g, b); addPix(x, y + 1, r, g, b); addPix(x + 1, y + 1, r, g, b); }
+  }
+}
+
+// ---------------- Stars ----------------
+#define NSTARS 64
+#define NSKY 40
+struct Star { float x, y, z; };
+static Star stars[NSTARS];
+static float skyX[NSKY], skyY[NSKY], starSpeed = 1.2f;
+
+static void initStars() {
+  for (auto &s : stars) { s.x = srand1() * 150; s.y = srand1() * 90; s.z = 2 + frand() * 418; }
+  for (int i = 0; i < NSKY; i++) { skyX[i] = srand1() * 170; skyY[i] = -4 - frand() * frand() * 80; }
+}
+static void stepStars() {
+  for (auto &s : stars) {
+    s.z -= starSpeed;
+    if (s.z < 2) { s.z += 418; s.x = srand1() * 150; s.y = srand1() * 90; }
+  }
+}
+static void drawStars3D() {   // stars streaming past (space)
+  for (auto &s : stars) {
+    const float br = 1.05f - s.z / 440;
+    float x0, y0, x1, y1;
+    project(s.x, s.y, s.z, x0, y0); project(s.x, s.y, s.z + starSpeed * 5 + 0.5f, x1, y1);
+    if (fabsf(x1 - x0) + fabsf(y1 - y0) < 1.2f) addPix((int)x0, (int)y0, 210 * br, 215 * br, 255 * br);
+    else line2(x0, y0, x1, y1, STARC, br);
+  }
+}
+static void drawSky(Col horizon) {        // fixed stars above the horizon + the horizon line
+  for (int i = 0; i < NSKY; i++) {
+    const float px = skyX[i], py = skyY[i];
+    const int b = ((i * 37 + (int)(gameT / 6)) % 23) == 0 ? 220 : 110;
+    addPix((int)(CX0 + px * bankC - py * bankS + shakeX), (int)(CY0 + px * bankS + py * bankC + shakeY), b, b, b + 30);
+  }
+  line2(CX0 - 220 * bankC + shakeX, CY0 - 220 * bankS + shakeY, CX0 + 220 * bankC + shakeX, CY0 + 220 * bankS + shakeY, horizon, 0.7f);
+}
+
+// ---------------- Game data ----------------
+struct Enemy { bool on; int delay, fireCool; float t, ax, ay, wx, wy, wz, phx, phy, leave; V3 p, prev; };
+#define MAXEN 5
+static Enemy en[MAXEN];
+struct Bolt { bool on; V3 p, v; float spin; };
+#define MAXBOLT 8
+static Bolt bolts[MAXBOLT];
+// towers on the surface (body + optional turret) and turrets on the rift's rim (no body)
+struct Tower { bool on, body, turret, checked; int fireCool; float x, z, hw, h; };
+#define MAXTOW 14
+static Tower tow[MAXTOW];
+enum { O_BEAM, O_PYLON, O_GATE, O_HALF };
+struct Obst { bool on, checked; uint8_t type; float z, a, b, sx, sy; };   // sx/sy: safe spot (autoplay)
+#define MAXOBS 8
+static Obst obs[MAXOBS];
+
+enum { S_TITLE, S_SPACE, S_SURFACE, S_CANYON, S_MISS, S_BOOM, S_DEAD };
+static int state = S_TITLE, scene = S_SPACE, stateT = 0;
+static int score = 0, hiScore = 0, wave = 1, shields = START_SHIELDS, kills = 0, need = 8, bonus = 0, spaceEndT = -1;
+static float dist = 0, phaseLen = 0, nextSpawn = 0, diff = 1, coreX = 0, coreY = 0;
+static float mapRX = 40, mapBY = 0, mapRY = 25;   // tilt -> ship position for the current phase
+static float kx = 0, ky = 0;                       // control deflection, -1..1
+static int fireCool = 0, laserT = 0, hitT = 0, invulT = 0, whiteT = 0, bannerT = 0;
+static float laserX = CX0, laserY = CY0;
+static char banner1[28], banner2[28];
+static bool autoplay = false, fireEvt = false, fireHeld = false, autoFire = false;
+static float ledR = 0, ledG = 0, ledB = 0;
+
+// tilt (written by the IMU task)
+static volatile float rollDeg = 0, pitchDeg = 0, rollRawDeg = 0, pitchRawDeg = 0;
+static float rollZero = 0, pitchZero = 30; static bool invX = false, invY = false;
+static float rax = 0, ray = 0, raz = 0;
+static Preferences prefs;
+
+static void flashLed(Col c, float k) { ledR = c.r * k; ledG = c.g * k; ledB = c.b * k; }
+static void setBanner(const char *a, const char *b, int t) {
+  snprintf(banner1, sizeof banner1, "%s", a); snprintf(banner2, sizeof banner2, "%s", b); bannerT = t;
+}
+static float waveSpeed() { return fminf(1.0f + 0.08f * (wave - 1), 1.6f); }
+static void clearEntities() {
+  memset(en, 0, sizeof en); memset(bolts, 0, sizeof bolts); memset(tow, 0, sizeof tow); memset(obs, 0, sizeof obs);
+}
+
+// ---------------- Phases ----------------
+static void startSpace() {
+  state = scene = S_SPACE; stateT = 0; clearEntities();
+  kills = 0; need = min(16, 6 + 2 * wave); worldSpeed = 0; spaceEndT = -1; starSpeed = 1.2f;
+  mapRX = 40; mapBY = 0; mapRY = 25;
+  for (int i = 0; i < MAXEN; i++) en[i].delay = 90 + i * 100;
+  char a[28], b[28];
+  snprintf(a, sizeof a, "WAVE %d", wave); snprintf(b, sizeof b, "DESTROY %d FIGHTERS", need);
+  setBanner(a, b, 200);
+}
+static void startSurface() {
+  state = scene = S_SURFACE; stateT = 0; clearEntities();
+  dist = 0; phaseLen = fminf(2600 + 300 * wave, 4200); nextSpawn = 40; worldSpeed = 1.5f * waveSpeed();
+  mapRX = 60; mapBY = 20; mapRY = 14;
+  setBanner("SURFACE RUN", "DODGE THE TOWERS", 200);
+}
+static void startCanyon(bool retry) {
+  state = scene = S_CANYON; stateT = 0; clearEntities();
+  dist = 0; phaseLen = fminf(3200 + 300 * wave, 5000); nextSpawn = 330; worldSpeed = 1.8f * waveSpeed();
+  mapRX = CAN_W - 5; mapBY = CAN_H / 2; mapRY = CAN_H / 2 - 5;
+  coreX = srand1() * (CAN_W - 9); coreY = 9 + frand() * (CAN_H - 18);
+  if (retry) setBanner("SECOND RUN", "HIT THE CORE", 200); else setBanner("ENTER THE RIFT", "SHOOT THE CORE AT THE END", 220);
+}
+static void startBoom() {
+  state = scene = S_BOOM; stateT = 0; clearEntities();
+  bonus = 5000 * wave + 1000 * shields; score += bonus;
+  shields = min(MAX_SHIELDS, shields + 1);
+  worldSpeed = 0; starSpeed = 0.5f; camX = camY = 0; whiteT = 40;
+  sparks({0, 0, 240}, ORANGE, 90, 3.0f); sparks({0, 0, 240}, YELLOW, 60, 2.0f);
+  flashLed(WHITE, 0.9f);
+}
+static void toTitle() {
+  if (score > hiScore) { hiScore = score; prefs.putInt("hi", hiScore); }
+  state = S_TITLE; stateT = 0; clearEntities(); camX = camY = 0; worldSpeed = 0; starSpeed = 1.0f; bannerT = 0;
+}
+static void newGame() {
+  rollZero = rollDeg; pitchZero = pitchDeg;          // the current grip becomes the centre
+  prefs.putFloat("zr", rollZero); prefs.putFloat("zp", pitchZero);
+  score = 0; wave = 1; shields = START_SHIELDS; diff = 1;
+  memset(deb, 0, sizeof deb); memset(spk, 0, sizeof spk);
+  startSpace();
+}
+
+static void hitPlayer() {
+  if (invulT > 0 || state == S_DEAD) return;
+  shields--; invulT = 50; hitT = 36;
+  flashLed(RED, 0.8f);
+  sparks({camX, camY, 5}, RED, 25, 0.5f);
+  if (shields <= 0) {
+    state = S_DEAD; stateT = 0; worldSpeed = 0; hitT = 90;
+    sparks({camX, camY, 8}, ORANGE, 80, 1.2f); sparks({camX, camY, 8}, RED, 60, 0.8f);
+  }
+}
+
+// ---------------- Entities ----------------
+static void fireBolt(V3 from, float closing) {
+  for (auto &b : bolts) if (!b.on) {
+    const float tx = camX + srand1() * 1.5f, ty = camY + srand1() * 1.5f, T = from.z / closing;
+    b.on = true; b.p = from; b.v = {(tx - from.x) / T, (ty - from.y) / T, -closing}; b.spin = frand() * 6;
+    return;
+  }
+}
+static void enemyPos(Enemy &e) {
+  e.p.x = e.ax * sinf(e.wx * e.t + e.phx);
+  e.p.y = e.ay * sinf(e.wy * e.t + e.phy);
+  e.p.z = 225 + 175 * cosf(e.wz * e.t) + e.leave;
+}
+static void spawnEnemy(Enemy &e) {
+  e.on = true; e.t = 0; e.leave = 0;
+  e.ax = 35 + frand() * 45; e.ay = 12 + frand() * 28;
+  e.wx = 0.005f + frand() * 0.007f; e.wy = 0.006f + frand() * 0.008f; e.wz = (0.0075f + frand() * 0.004f) * (0.9f + 0.1f * diff);
+  e.phx = frand() * 6.28f; e.phy = frand() * 6.28f;
+  enemyPos(e); e.prev = e.p; e.prev.z += 1;
+  e.fireCool = 120 + xr() % 200;
+}
+static M3 enemyRot(const Enemy &e) {
+  const float vx = e.p.x - e.prev.x, vy = e.p.y - e.prev.y, vz = e.p.z - e.prev.z;
+  const float yaw = atan2f(vx, vz), pitch = -atan2f(vy, sqrtf(vx * vx + vz * vz) + 1e-4f);
+  return mmul(mmul(rotY(yaw), rotX(pitch)), rotZ(sinf(e.t * 0.03f) * 0.6f));
+}
+static void spawnTower() {
+  for (auto &t : tow) if (!t.on) {
+    t = {};
+    t.on = t.body = true; t.z = zFar - 10;
+    t.x = (frand() < 0.4f) ? camX + srand1() * 8 : srand1() * 80;
+    t.x = clampf(t.x, -85, 85);
+    t.hw = 3.5f + frand() * 3; t.h = 8 + frand() * 30;
+    t.turret = frand() < 0.45f; t.fireCool = 60 + xr() % 200;
+    return;
+  }
+}
+static void spawnRimTurret(float z) {
+  for (auto &t : tow) if (!t.on) {
+    t = {};
+    t.on = t.turret = true; t.body = false; t.z = z;
+    t.x = (xr() & 1) ? CAN_W + 4 : -CAN_W - 4; t.hw = 2.5f; t.h = CAN_H; t.fireCool = 40 + xr() % 120;
+    return;
+  }
+}
+static void spawnObstacle(float z) {
+  Obst *o = nullptr;
+  for (auto &q : obs) if (!q.on) { o = &q; break; }
+  if (!o) return;
+  const float xMin = -mapRX, xMax = mapRX, yMin = mapBY - mapRY, yMax = mapBY + mapRY;
+  o->on = true; o->checked = false; o->z = z; o->type = xr() % 4; o->sx = o->sy = 999;
+  switch (o->type) {
+    case O_BEAM: {   // horizontal bar across the rift: go over or under
+      o->a = 10 + frand() * 20;
+      const float below = o->a - SHIP_R - yMin, above = yMax - (o->a + 5 + SHIP_R);
+      o->sy = below > above ? (yMin + o->a - SHIP_R) / 2 : (o->a + 5 + SHIP_R + yMax) / 2;
+      break;
+    }
+    case O_PYLON: {  // vertical column: go around
+      o->a = srand1() * 12;
+      const float left = (o->a - 3.5f - SHIP_R) - xMin, right = xMax - (o->a + 3.5f + SHIP_R);
+      o->sx = left > right ? (xMin + o->a - 3.5f - SHIP_R) / 2 : (o->a + 3.5f + SHIP_R + xMax) / 2;
+      break;
+    }
+    case O_GATE:     // wall with a window: fly through it
+      o->a = srand1() * (xMax - GATE_X); o->b = yMin + GATE_Y + frand() * (yMax - yMin - 2 * GATE_Y);
+      o->sx = o->a; o->sy = o->b;
+      break;
+    default:         // half wall from one side
+      o->a = (xr() & 1) ? 1 : -1;
+      o->sx = o->a < 0 ? (1 + SHIP_R + xMax) / 2 : (xMin - 1 - SHIP_R) / 2;
+      break;
+  }
+}
+static bool obstHits(const Obst &o) {
+  switch (o.type) {
+    case O_BEAM:  return camY + SHIP_R > o.a && camY - SHIP_R < o.a + 5;
+    case O_PYLON: return fabsf(camX - o.a) < 3.5f + SHIP_R;
+    case O_GATE:  return fabsf(camX - o.a) > GATE_X - SHIP_R || fabsf(camY - o.b) > GATE_Y - SHIP_R;
+    default:      return o.a < 0 ? camX < 1 + SHIP_R : camX > -1 - SHIP_R;
+  }
+}
+
+// ---------------- Targeting / shooting ----------------
+enum { T_NONE, T_ENEMY, T_BOLT, T_TURRET, T_CORE };
+static float coreZ() { return phaseLen - dist; }
+static int findTarget(float cx, float cy, int &idx) {
+  int kind = T_NONE; float bestZ = 1e9f; idx = -1;
+  auto test = [&](float x, float y, float z, float size, int k, int i) {
+    if (z < 4 || z > zFar) return;
+    float sx, sy; project(x, y, z, sx, sy);
+    float r = FOC * size / z; if (r < 3) r = 3; r += 2;
+    const float dx = sx - cx, dy = sy - cy;
+    if (dx * dx + dy * dy < r * r && z < bestZ) { bestZ = z; kind = k; idx = i; }
+  };
+  if (state == S_SPACE) for (int i = 0; i < MAXEN; i++) if (en[i].on) test(en[i].p.x, en[i].p.y, en[i].p.z, 6, T_ENEMY, i);
+  for (int i = 0; i < MAXBOLT; i++) if (bolts[i].on) test(bolts[i].p.x, bolts[i].p.y, bolts[i].p.z, 2.5f, T_BOLT, i);
+  for (int i = 0; i < MAXTOW; i++) if (tow[i].on && tow[i].turret) test(tow[i].x, tow[i].h + 1.5f, tow[i].z + tow[i].hw, 3, T_TURRET, i);
+  if (state == S_CANYON && coreZ() < 280) test(coreX, coreY, coreZ(), CORE_R + 1, T_CORE, 0);
+  return kind;
+}
+static void shoot() {
+  fireCool = FIRE_COOL; laserT = 10;
+  laserX = CX0 + kx * CRX; laserY = CY0 - ky * CRY;
+  int i; const int k = findTarget(laserX, laserY, i);
+  if (k == T_ENEMY) {
+    Enemy &e = en[i];
+    explodeModel(WRAITH_V, WRAITH_NV, WRAITH_E, WRAITH_NE, e.p, enemyRot(e), 1, GREEN);
+    sparks(e.p, YELLOW, 30, 0.8f);
+    e.on = false; e.delay = 90 + xr() % 120; kills++; score += 1000;
+    flashLed(GREEN, 0.5f);
+  } else if (k == T_BOLT) {
+    sparks(bolts[i].p, ORANGE, 16, 0.5f); bolts[i].on = false; score += 50;
+    flashLed(ORANGE, 0.25f);
+  } else if (k == T_TURRET) {
+    Tower &t = tow[i];
+    explodeBox(t.x - t.hw * 0.5f, t.h, t.z + t.hw * 0.5f, t.x + t.hw * 0.5f, t.h + 3, t.z + t.hw * 1.5f, YELLOW);
+    sparks({t.x, t.h + 1.5f, t.z + t.hw}, YELLOW, 20, 0.6f);
+    t.turret = false; if (!t.body) t.on = false; score += 250;
+    flashLed(YELLOW, 0.4f);
+  } else if (k == T_CORE) {
+    score += 2000;
+    startBoom();
+  }
+}
+
+// ---------------- Autopilot (serial 'a', for demos and testing) ----------------
+static void autoPilot() {
+  float tx = kx, ty = ky; bool dodge = false;
+  if (state == S_CANYON) {
+    const Obst *best = nullptr;
+    for (auto &o : obs) if (o.on && !o.checked && o.z > -1 && o.z < 170 && (!best || o.z < best->z)) best = &o;
+    if (best) {
+      if (best->sx < 900) tx = best->sx / mapRX;
+      if (best->sy < 900) ty = (best->sy - mapBY) / mapRY;
+      dodge = true;
+    }
+  } else if (state == S_SURFACE) {
+    const Tower *best = nullptr;
+    for (auto &t : tow) if (t.on && t.body && !t.checked && t.z > -2 && t.z < 150 &&
+                            fabsf(camX - t.x) < t.hw + 7 && camY < t.h + 5 && (!best || t.z < best->z)) best = &t;
+    if (best) {
+      float s = camX >= best->x ? 1 : -1;
+      if (fabsf(best->x + s * (best->hw + 9)) > mapRX) s = -s;
+      tx = (best->x + s * (best->hw + 9)) / mapRX; ty = -0.3f; dodge = true;
+    }
+  }
+  if (!dodge) {   // aim: the core, else the nearest bolt, else the nearest fighter / turret
+    V3 p = {0, 0, -1};
+    float bz = 1e9f;
+    if (state == S_CANYON && coreZ() < 330) p = {coreX, coreY, coreZ()};
+    else {
+      for (auto &b : bolts) if (b.on && b.p.z > 20 && b.p.z < 200 && b.p.z < bz) { bz = b.p.z; p = b.p; }
+      if (p.z < 0) {
+        for (auto &e : en) if (e.on && e.p.z < 320 && e.p.z < bz) { bz = e.p.z; p = e.p; }
+        for (auto &t : tow) if (t.on && t.turret && t.z > 30 && t.z < 260 && t.z < bz) { bz = t.z; p = {t.x, t.h + 1.5f, t.z + t.hw}; }
+      }
+    }
+    if (p.z > 0) {
+      tx = FOC * p.x / (p.z * CRX + FOC * mapRX);
+      ty = FOC * (p.y - mapBY) / (p.z * CRY + FOC * mapRY);
+    } else { tx = 0.3f * sinf(gameT * 0.01f); ty = 0; }
+  }
+  kx += clampf(clampf(tx, -1, 1) - kx, -0.03f, 0.03f);
+  ky += clampf(clampf(ty, -1, 1) - ky, -0.03f, 0.03f);
+  int i; autoFire = findTarget(CX0 + kx * CRX, CY0 - ky * CRY, i) != T_NONE;
+}
+
+// ---------------- Game step ----------------
+static void gameStep() {
+  gameT++; stateT++;
+  const bool playing = state == S_SPACE || state == S_SURFACE || state == S_CANYON;
+
+  // control: tilt (or autopilot) -> deflection -> ship position, with a little banking
+  if (autoplay && playing) autoPilot();
+  else {
+    autoFire = false;
+    kx = clampf((rollDeg - rollZero) * (invX ? -1 : 1) / TILT_FULL, -1, 1);
+    ky = clampf((pitchDeg - pitchZero) * (invY ? -1 : 1) / TILT_FULL, -1, 1);
+  }
+  float vx = 0;
+  if (playing) { const float nx = kx * mapRX; vx = nx - camX; camX = nx; camY = mapBY + ky * mapRY; }
+  bankA += (clampf(-vx * 0.2f, -0.25f, 0.25f) - bankA) * 0.08f;
+  bankC = cosf(bankA); bankS = sinf(bankA);
+  shakeX = hitT > 0 ? srand1() * hitT * 0.12f : 0; shakeY = hitT > 0 ? srand1() * hitT * 0.12f : 0;
+
+  if (fireCool) fireCool--;
+  if (laserT) laserT--;
+  if (hitT) hitT--;
+  if (invulT) invulT--;
+  if (whiteT) whiteT--;
+  if (bannerT) bannerT--;
+  stepStars();
+  stepEffects();
+
+  if (playing && fireCool == 0 && (fireEvt || fireHeld || autoFire)) shoot();
+  const bool fe = fireEvt; fireEvt = false;
+
+  for (auto &b : bolts) if (b.on && playing) {
+    b.p.x += b.v.x; b.p.y += b.v.y; b.p.z += b.v.z; b.spin += 0.15f;
+    if (b.p.z <= 0.5f) {
+      b.on = false;
+      if (fabsf(b.p.x - camX) < 5 && fabsf(b.p.y - camY) < 5) hitPlayer();
+    }
+  }
+
+  switch (state) {
+    case S_TITLE:
+      if (fe) newGame();
+      break;
+
+    case S_SPACE: {
+      const int maxOn = min(MAXEN, 2 + (wave + 1) / 2);
+      int onCount = 0; for (auto &e : en) onCount += e.on;
+      for (int i = 0; i < maxOn; i++) {
+        Enemy &e = en[i];
+        if (!e.on) {
+          if (spaceEndT < 0 && --e.delay <= 0 && kills + onCount < need) { spawnEnemy(e); onCount++; }
+          continue;
+        }
+        e.prev = e.p; e.t += 1;
+        if (spaceEndT >= 0) e.leave += 3;
+        enemyPos(e);
+        if (e.p.z > zFar + 50) { e.on = false; continue; }
+        if (spaceEndT < 0 && --e.fireCool <= 0) {
+          if (e.p.z > 90 && e.p.z < 300 && e.p.z < e.prev.z) {
+            fireBolt(e.p, 1.3f * waveSpeed());
+            e.fireCool = (int)((170 + xr() % 220) / diff);
+          } else e.fireCool = 20;
+        }
+      }
+      if (kills >= need && spaceEndT < 0) { spaceEndT = stateT; setBanner("FIGHTERS CLEARED", "APPROACHING THE BASTION", 260); }
+      if (spaceEndT >= 0) {
+        starSpeed = fminf(starSpeed + 0.04f, 7.0f);
+        if (stateT - spaceEndT > STEP_HZ * 5 / 2) { whiteT = 16; startSurface(); }
+      }
+      break;
+    }
+
+    case S_SURFACE:
+      dist += worldSpeed;
+      if (dist < phaseLen && dist >= nextSpawn) { spawnTower(); nextSpawn = dist + (26 + frand() * 40) / fminf(1.6f, 0.85f + 0.15f * wave); }
+      for (auto &t : tow) if (t.on) {
+        t.z -= worldSpeed;
+        if (t.z + 2 * t.hw < -3) { t.on = false; continue; }
+        if (!t.checked && t.z < 0.5f) {
+          t.checked = true;
+          if (fabsf(camX - t.x) < t.hw + SHIP_R && camY < t.h + SHIP_R) {
+            hitPlayer(); explodeBox(t.x - t.hw, 0, t.z, t.x + t.hw, t.h, t.z + 2 * t.hw, CYAN); t.on = false; continue;
+          }
+        }
+        if (t.turret && t.z > 70 && t.z < 300 && --t.fireCool <= 0) {
+          fireBolt({t.x, t.h + 2, t.z + t.hw}, worldSpeed + 0.7f);
+          t.fireCool = (int)((240 + xr() % 300) / diff);
+        }
+      }
+      if (dist >= phaseLen) {
+        bool any = false; for (auto &t : tow) any |= t.on;
+        if (!any) { whiteT = 16; startCanyon(false); }
+      }
+      break;
+
+    case S_CANYON: {
+      dist += worldSpeed;
+      while (nextSpawn < phaseLen - 380 && nextSpawn - dist < zFar - 5) {
+        spawnObstacle(nextSpawn - dist);
+        if (frand() < 0.3f) spawnRimTurret(nextSpawn - dist + 40);
+        nextSpawn += fmaxf(80.0f, 175.0f - 12.0f * wave) + frand() * 60;
+      }
+      for (auto &o : obs) if (o.on) {
+        o.z -= worldSpeed;
+        if (!o.checked && o.z < 0.5f) {
+          o.checked = true;
+          if (obstHits(o)) { hitPlayer(); sparks({camX, camY, 4}, ORANGE, 30, 0.6f); }
+        }
+        if (o.z < -8) o.on = false;
+      }
+      for (auto &t : tow) if (t.on) {
+        t.z -= worldSpeed;
+        if (t.z < -8) { t.on = false; continue; }
+        if (t.turret && t.z > 70 && t.z < 300 && --t.fireCool <= 0) {
+          fireBolt({t.x, t.h + 2, t.z + t.hw}, worldSpeed + 0.6f);
+          t.fireCool = (int)((200 + xr() % 260) / diff);
+        }
+      }
+      if (state == S_CANYON && coreZ() < 22) {
+        state = scene = S_MISS; stateT = 0; worldSpeed = 0; starSpeed = 2.0f; camX = camY = 0;
+        clearEntities();
+        setBanner("MISSED THE CORE", "COMING AROUND", 300);
+      } else if (coreZ() < 280) {   // the core pulses the status LED while it is in range
+        const float k = 0.15f + 0.15f * sinf(gameT * 0.2f); flashLed(MAGENTA, k);
+      }
+      break;
+    }
+
+    case S_MISS:
+      if (stateT > 300) startCanyon(true);
+      break;
+
+    case S_BOOM:
+      if (stateT > 600) { wave++; diff = fminf(1 + 0.15f * (wave - 1), 2.0f); startSpace(); }
+      break;
+
+    case S_DEAD:
+      if (stateT > 540) toTitle();
+      break;
+  }
+}
+
+// ---------------- Rendering ----------------
+static void drawWraith(const Enemy &e, Col c, float in) {
+  drawModel(WRAITH_V, WRAITH_NV, WRAITH_E, WRAITH_NE, e.p, enemyRot(e), 1, c, in);
+}
+static void drawBolts() {
+  for (auto &b : bolts) if (b.on && b.p.z > ZNEAR) {
+    float sx, sy; project(b.p.x, b.p.y, b.p.z, sx, sy);
+    const float r = clampf(FOC * 2.2f / b.p.z, 1.5f, 28), in = b.p.z > 300 ? 0.7f : 1.2f;
+    for (int k = 0; k < 6; k++) {
+      const float a = b.spin + k * 1.0472f;
+      line2(sx, sy, sx + cosf(a) * r, sy + sinf(a) * r, ORANGE, in, r > 4);
+    }
+    if (r > 3) for (int k = 0; k < 6; k++) {
+      const float a0 = -b.spin + k * 1.0472f, a1 = a0 + 1.0472f, q = r * 0.45f;
+      line2(sx + cosf(a0) * q, sy + sinf(a0) * q, sx + cosf(a1) * q, sy + sinf(a1) * q, RED, in);
+    }
+  }
+}
+static void drawTowers() {
+  const float blink = 0.8f + 0.4f * ((gameT / 10) & 1);
+  for (auto &t : tow) if (t.on) {
+    if (t.body) box3(t.x - t.hw, 0, t.z, t.x + t.hw, t.h, t.z + 2 * t.hw, CYAN, 0.9f);
+    if (t.turret) {
+      const float q = t.hw * 0.5f;
+      box3(t.x - q, t.h, t.z + t.hw - q, t.x + q, t.h + 3, t.z + t.hw + q, YELLOW, blink);
+      line3({t.x, t.h + 1.5f, t.z + t.hw - q}, {t.x + (camX - t.x) * 0.05f, t.h + 1.5f, t.z + t.hw - q - 4}, YELLOW, blink);
+    }
+  }
+}
+
+static void renderSpace() {
+  drawStars3D();
+  // the Bastion grows as you clear the fighters
+  const float prog = fminf(1.0f, (float)kills / need), extra = spaceEndT >= 0 ? (stateT - spaceEndT) * 1.5f : 0;
+  const float saveFar = zFar; zFar = 2500;
+  drawBastion({0, 25, fmaxf(1150 - 550 * prog - extra, 200)}, 110, mmul(rotY(gameT * 0.003f), rotX(0.35f)), PURPLE, 0.8f);
+  zFar = saveFar;
+  for (auto &e : en) if (e.on) drawWraith(e, GREEN, e.p.z > zFar ? 0 : 1.1f);
+  drawBolts();
+}
+static void renderSurface() {
+  drawSky(GRIDG);
+  for (int i = -6; i <= 6; i++) line3({i * 30.0f, 0, ZNEAR}, {i * 30.0f, 0, zFar}, GRIDG, 0.8f);
+  for (int n = (int)ceilf((dist + ZNEAR) / 30); n * 30 - dist < zFar; n++) {
+    const float z = n * 30 - dist;
+    line3({-180, 0, z}, {180, 0, z}, GRIDG, 0.8f);
+  }
+  drawTowers();
+  drawBolts();
+}
+static void drawObstacle(const Obst &o) {
+  const float W = CAN_W, H = CAN_H, z = o.z, pulse = 1.0f + 0.25f * sinf(gameT * 0.15f);
+  switch (o.type) {
+    case O_BEAM:  box3(-W, o.a, z, W, o.a + 5, z + 3, RED, pulse, true); break;
+    case O_PYLON: box3(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true); break;
+    case O_GATE: {
+      const float x0 = o.a - GATE_X, x1 = o.a + GATE_X, y0 = o.b - GATE_Y, y1 = o.b + GATE_Y;
+      rectZ(-W, 0, W, H, z, ORANGE, 0.9f);
+      rectZ(x0, y0, x1, y1, z, ORANGE, pulse, true); rectZ(x0, y0, x1, y1, z + 3, ORANGE, 0.6f);
+      line3({x0, y0, z}, {x0, y0, z + 3}, ORANGE, 0.6f); line3({x1, y0, z}, {x1, y0, z + 3}, ORANGE, 0.6f);
+      line3({x0, y1, z}, {x0, y1, z + 3}, ORANGE, 0.6f); line3({x1, y1, z}, {x1, y1, z + 3}, ORANGE, 0.6f);
+      line3({-W, 0, z}, {x0, y0, z}, ORANGE, 0.6f); line3({W, 0, z}, {x1, y0, z}, ORANGE, 0.6f);
+      line3({-W, H, z}, {x0, y1, z}, ORANGE, 0.6f); line3({W, H, z}, {x1, y1, z}, ORANGE, 0.6f);
+      break;
+    }
+    default: {
+      const float x0 = o.a < 0 ? -W : -1, x1 = o.a < 0 ? 1 : W;
+      box3(x0, 0, z, x1, H, z + 3, RED, pulse, true);
+      line3({x0, 0, z}, {x1, H, z}, RED, 0.7f); line3({x0, H, z}, {x1, 0, z}, RED, 0.7f);
+    }
+  }
+}
+static void renderCanyon() {
+  drawSky(DIMBLUE);
+  const float W = CAN_W, H = CAN_H, ez = coreZ(), zEnd = fminf(zFar, ez);
+  // long edges of the rift and the surface beyond its rims
+  line3({-W, H, ZNEAR}, {-W, H, zEnd}, BLUE, 1.0f); line3({W, H, ZNEAR}, {W, H, zEnd}, BLUE, 1.0f);
+  line3({-W, 0, ZNEAR}, {-W, 0, zEnd}, BLUE, 0.8f); line3({W, 0, ZNEAR}, {W, 0, zEnd}, BLUE, 0.8f);
+  line3({-W, H / 2, ZNEAR}, {-W, H / 2, zEnd}, DIMBLUE, 0.6f); line3({W, H / 2, ZNEAR}, {W, H / 2, zEnd}, DIMBLUE, 0.6f);
+  line3({-W - 30, H, ZNEAR}, {-W - 30, H, zEnd}, DIMBLUE, 0.6f); line3({W + 30, H, ZNEAR}, {W + 30, H, zEnd}, DIMBLUE, 0.6f);
+  for (int i = (int)ceilf((dist + ZNEAR) / RIB); ; i++) {
+    const float z = i * RIB - dist;
+    if (z > zEnd) break;
+    line3({-W - 30, H, z}, {-W, H, z}, DIMBLUE, 0.6f); line3({-W, H, z}, {-W, 0, z}, BLUE, 0.9f);
+    line3({-W, 0, z}, {W, 0, z}, DIMBLUE, 0.8f);
+    line3({W, 0, z}, {W, H, z}, BLUE, 0.9f); line3({W, H, z}, {W + 30, H, z}, DIMBLUE, 0.6f);
+    uint32_t h = (uint32_t)i * 2654435761u; h ^= h >> 15;   // wall panels, fixed per rib
+    if ((h & 3) != 3) {
+      const float x = (h & 4) ? W : -W, y0 = 5 + ((h >> 4) & 15) * 1.4f, y1 = fminf(y0 + 6 + ((h >> 8) & 7) * 1.5f, H - 3);
+      const float z0 = z + 6, z1 = fminf(z + RIB - 6, zEnd);
+      if (z1 > z0) {
+        line3({x, y0, z0}, {x, y1, z0}, DIMBLUE, 0.8f); line3({x, y1, z0}, {x, y1, z1}, DIMBLUE, 0.8f);
+        line3({x, y1, z1}, {x, y0, z1}, DIMBLUE, 0.8f); line3({x, y0, z1}, {x, y0, z0}, DIMBLUE, 0.8f);
+      }
+    }
+  }
+  // end wall with the reactor core
+  if (ez < zFar) {
+    rectZ(-W, 0, W, H, ez, BLUE, 1.0f);
+    line3({-W, H / 2, ez}, {coreX - CORE_R * 1.6f, H / 2, ez}, DIMBLUE, 0.7f); line3({coreX + CORE_R * 1.6f, H / 2, ez}, {W, H / 2, ez}, DIMBLUE, 0.7f);
+    const float pulse = 1.0f + 0.4f * sinf(gameT * 0.2f), rot = gameT * 0.02f;
+    for (int k = 0; k < 6; k++) {
+      const float a0 = rot + k * 1.0472f, a1 = a0 + 1.0472f, b0 = -rot * 2 + k * 1.0472f, b1 = b0 + 1.0472f, r2 = CORE_R * 0.5f;
+      line3({coreX + cosf(a0) * CORE_R, coreY + sinf(a0) * CORE_R, ez}, {coreX + cosf(a1) * CORE_R, coreY + sinf(a1) * CORE_R, ez}, MAGENTA, pulse, true);
+      line3({coreX + cosf(b0) * r2, coreY + sinf(b0) * r2, ez}, {coreX + cosf(b1) * r2, coreY + sinf(b1) * r2, ez}, MAGENTA, pulse);
+      line3({coreX + cosf(b0) * r2, coreY + sinf(b0) * r2, ez}, {coreX + cosf(a0) * CORE_R, coreY + sinf(a0) * CORE_R, ez}, MAGENTA, 0.6f * pulse);
+    }
+  }
+  for (auto &o : obs) if (o.on) drawObstacle(o);
+  drawTowers();
+  drawBolts();
+}
+static void renderBoom() {
+  drawStars3D();
+  const float t = stateT, fade = clampf(1 - t / 520, 0, 1), r = 70;
+  const M3 R = rotY(gameT * 0.004f);
+  V3 v[12]; xformModel(ICO_V, 12, {0, 0, 240}, R, r, v);
+  for (int i = 0; i < 30; i++) {
+    const V3 a = v[ICO_E[i][0]], b = v[ICO_E[i][1]];
+    V3 m = {(a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2};
+    const V3 d = {m.x, m.y, m.z - 240};
+    const float dl = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z) + 1e-3f, push = t * (0.35f + 0.08f * (i % 5)) / dl;
+    m = {m.x + d.x * push, m.y + d.y * push, m.z + d.z * push};
+    const float s = 0.5f * fmaxf(0.1f, 1 - t / 700), sp = t * 0.01f * ((i & 1) ? 1 : -1);
+    const float hx = (b.x - a.x) * s, hy = (b.y - a.y) * s, hz = (b.z - a.z) * s;
+    const float cs = cosf(sp), sn = sinf(sp);   // tumble each edge around the view axis
+    const float rx = hx * cs - hy * sn, ry = hx * sn + hy * cs;
+    line3({m.x - rx, m.y - ry, m.z - hz}, {m.x + rx, m.y + ry, m.z + hz}, (i % 3) ? PURPLE : ORANGE, 1.3f * fade);
+  }
+  for (int ring = 0; ring < 2; ring++) {          // shock waves
+    const float rr = (t - ring * 40) * 1.6f; if (rr <= 0) continue;
+    const float in = clampf(1 - rr / 500, 0, 1) * 1.2f;
+    V3 prev = {0, 0, 0};
+    for (int i = 0; i <= 32; i++) {
+      const float a = i * 6.2832f / 32;
+      const V3 w = {cosf(a) * rr, sinf(a) * rr * 0.25f * (ring ? -1 : 1), 240 + sinf(a) * rr};
+      if (i) line3(prev, w, ring ? YELLOW : ORANGE, in);
+      prev = w;
+    }
+  }
+  vtextC(CX0, 18, "BASTION DESTROYED", 2, YELLOW, 1.2f, true);
+  if (stateT > 90) {
+    char buf[28]; snprintf(buf, sizeof buf, "BONUS %d", bonus);
+    vtextC(CX0, 104, buf, 2, CYAN, 1.2f, true);
+  }
+  if (stateT > 200) vtextC(CX0, 124, "SHIELD RESTORED", 1, GREEN, 1.2f);
+}
+static void renderTitle() {
+  drawStars3D();
+  drawBastion({0, -8, 150}, 34, mmul(rotY(gameT * 0.006f), rotX(0.45f)), PURPLE, 1.0f);
+  // a fighter circling the fortress
+  Enemy e = {}; const float a = gameT * 0.012f;
+  e.p = {cosf(a) * 75, -8 + sinf(a * 1.7f) * 12, 150 + sinf(a) * 75};
+  const float a2 = a - 0.05f; e.prev = {cosf(a2) * 75, -8 + sinf(a2 * 1.7f) * 12, 150 + sinf(a2) * 75}; e.t = gameT;
+  drawWraith(e, GREEN, 1.0f);
+  const float hue = 0.5f + 0.5f * sinf(gameT * 0.03f);
+  const Col tc = {(uint8_t)(60 + 120 * hue), (uint8_t)(200 - 40 * hue), 255};
+  vtextC(CX0, 8, "STAR RIFT", 4, tc, 1.3f, true);
+  char buf[24]; snprintf(buf, sizeof buf, "HIGH %06d", hiScore);
+  vtextC(CX0, 98, buf, 1, YELLOW, 1.2f);
+  if ((gameT / 40) & 1) vtextC(CX0, 110, "PRESS FIRE", 2, WHITE, 1.1f);
+  vtextC(CX0, 126, "TILT TO FLY", 1, CYAN, 1.0f);
+}
+
+static void drawCrosshair() {
+  const float cx = CX0 + kx * CRX, cy = CY0 - ky * CRY;
+  int i; const bool lock = findTarget(cx, cy, i) != T_NONE;
+  const Col c = lock ? RED : YELLOW; const float in = lock ? 1.4f : 1.1f;
+  line2(cx - 10, cy, cx - 4, cy, c, in, lock); line2(cx + 4, cy, cx + 10, cy, c, in, lock);
+  line2(cx, cy - 8, cx, cy - 3, c, in, lock); line2(cx, cy + 3, cx, cy + 8, c, in, lock);
+  addPix((int)cx, (int)cy, c.r, c.g, c.b);
+}
+static void drawLasers() {
+  if (!laserT) return;
+  const float k = 1 - laserT / 10.0f, a = 0.5f + laserT / 10.0f;   // beams shrink towards the target
+  const float lx = 4 + (laserX - 4) * k, ly = SH - 1 + (laserY - SH + 1) * k;
+  const float rx = SW - 5 + (laserX - SW + 5) * k;
+  line2(lx, ly, laserX, laserY, LASER, a, true);
+  line2(rx, ly, laserX, laserY, LASER, a, true);
+}
+static void drawHud() {
+  char buf[24];
+  snprintf(buf, sizeof buf, "%06d", score % 1000000); vtext(3, 3, buf, 1, GREEN, 1.2f);
+  const bool low = shields <= 2;
+  for (int i = 0; i < MAX_SHIELDS; i++) {
+    const float x = SW - 5 - (MAX_SHIELDS - 1 - i) * 5;
+    if (i < shields) {
+      const Col c = low ? RED : GREEN; const float in = low && ((gameT / 15) & 1) ? 0.4f : 1.2f;
+      line2(x, 3, x, 9, c, in); line2(x + 1, 3, x + 1, 9, c, in);
+    } else addPix((int)x, 9, 60, 60, 60);
+  }
+  if (scene == S_SPACE) { snprintf(buf, sizeof buf, "TARGETS %d", max(0, need - kills)); vtextC(CX0, 3, buf, 1, CYAN, 1.0f); }
+  else if (scene == S_SURFACE) { snprintf(buf, sizeof buf, "WAVE %d", wave); vtextC(CX0, 3, buf, 1, CYAN, 1.0f); }
+  else if (scene == S_CANYON) {
+    const float p = clampf(dist / phaseLen, 0, 1);
+    line2(90, 6, 150, 6, DIMBLUE, 1.0f);
+    line2(90 + 60 * p, 3, 90 + 60 * p, 9, CYAN, 1.3f);
+    addPix(150, 5, 255, 60, 220); addPix(150, 6, 255, 60, 220); addPix(150, 7, 255, 60, 220);
+    if (coreZ() < 280 && ((gameT / 12) & 1)) vtextC(CX0, 124, "FIRE", 1, MAGENTA, 1.3f, true);
+  }
+}
+
+static void render() {
+  if (whiteT > 0) {   // flash
+    const int v = min(255, whiteT * 10);
+    const uint16_t c = ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3);
+    for (int i = 0; i < SW * SH; i++) fb[i] = c;
+  } else memset(fb, 0, SW * SH * 2);
+
+  switch (state) {
+    case S_TITLE: renderTitle(); break;
+    case S_SPACE: renderSpace(); break;
+    case S_SURFACE: renderSurface(); break;
+    case S_CANYON: renderCanyon(); break;
+    case S_MISS: drawStars3D(); break;
+    case S_BOOM: renderBoom(); break;
+    case S_DEAD:
+      if (scene == S_SPACE) renderSpace(); else if (scene == S_SURFACE) renderSurface(); else renderCanyon();
+      break;
+  }
+  drawEffects();
+  if (state == S_SPACE || state == S_SURFACE || state == S_CANYON) { drawLasers(); drawCrosshair(); }
+  if (state != S_TITLE) drawHud();
+  if (bannerT > 0) {
+    const float a = fminf(1.0f, bannerT / 30.0f);
+    vtextC(CX0, 40, banner1, 2, WHITE, 1.2f * a, true);
+    vtextC(CX0, 62, banner2, 1, CYAN, 1.2f * a);
+  }
+  if (state == S_DEAD) {
+    char buf[24];
+    vtextC(CX0, 42, "GAME OVER", 3, RED, 1.3f, true);
+    snprintf(buf, sizeof buf, "SCORE %06d", score); vtextC(CX0, 74, buf, 1, WHITE, 1.2f);
+  }
+  if (hitT > 0) {     // red frame when hit
+    const float a = hitT / 30.0f;
+    for (int i = 0; i < 3; i++) {
+      line2(i, i, SW - 1 - i, i, RED, a); line2(i, SH - 1 - i, SW - 1 - i, SH - 1 - i, RED, a);
+      line2(i, i, i, SH - 1 - i, RED, a); line2(SW - 1 - i, i, SW - 1 - i, SH - 1 - i, RED, a);
+    }
+  }
+  if (autoplay) vtext(3, SH - 9, "AUTO", 1, YELLOW, 1.0f);
+}
+
+// ---------------- LCD (raw SPI + DMA) ----------------
+static spi_device_handle_t lcd;
+#define LINES_PER_CHUNK 27
+#define NCHUNK (SH / LINES_PER_CHUNK)
+static uint16_t *fbuf[2];
+static spi_transaction_t ftr[NCHUNK];
+static int pending = 0;
+
+static void lcdCmd(uint8_t cmd, const uint8_t *data = nullptr, int len = 0) {
+  spi_transaction_t t = {};
+  gpio_set_level((gpio_num_t)PIN_DC, 0);
+  t.length = 8; t.flags = SPI_TRANS_USE_TXDATA; t.tx_data[0] = cmd;
+  spi_device_polling_transmit(lcd, &t);
+  if (len) {
+    gpio_set_level((gpio_num_t)PIN_DC, 1);
+    spi_transaction_t d = {};
+    d.length = len * 8;
+    if (len <= 4) { d.flags = SPI_TRANS_USE_TXDATA; memcpy(d.tx_data, data, len); }
+    else d.tx_buffer = data;
+    spi_device_polling_transmit(lcd, &d);
+  }
+}
+static void lcdWindow(int x0, int y0, int x1, int y1) {
+  uint8_t ca[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
+  uint8_t ra[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1};
+  lcdCmd(0x2A, ca, 4); lcdCmd(0x2B, ra, 4);
+}
+static void lcdInit() {
+  spi_bus_config_t bus = {};
+  bus.mosi_io_num = PIN_MOSI; bus.miso_io_num = -1; bus.sclk_io_num = PIN_SCLK;
+  bus.quadwp_io_num = -1; bus.quadhd_io_num = -1;
+  bus.max_transfer_sz = SW * LINES_PER_CHUNK * 2 + 16;
+  spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+  spi_device_interface_config_t dev = {};
+  dev.clock_speed_hz = SPI_HZ; dev.mode = 0; dev.spics_io_num = PIN_CS;
+  dev.queue_size = NCHUNK + 1; dev.flags = SPI_DEVICE_NO_DUMMY;
+  spi_bus_add_device(SPI2_HOST, &dev, &lcd);
+
+  pinMode(PIN_DC, OUTPUT);
+  pinMode(PIN_RST, OUTPUT);
+  digitalWrite(PIN_RST, 0); delay(10); digitalWrite(PIN_RST, 1); delay(120);
+  lcdCmd(0x01); delay(150);                         // SWRESET
+  lcdCmd(0x11); delay(120);                         // SLPOUT
+  uint8_t v = 0x55; lcdCmd(0x3A, &v, 1);            // 16-bit colour
+  v = LCD_MADCTL; lcdCmd(0x36, &v, 1);
+  lcdCmd(0x21);                                     // INVON (IPS panel)
+  lcdCmd(0x13);                                     // NORON
+
+  for (int i = 0; i < 2; i++) {
+    fbuf[i] = (uint16_t *)heap_caps_malloc(SW * SH * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    memset(fbuf[i], 0, SW * SH * 2);
+  }
+  // black out the controller's whole 320x240 memory once (pixels just outside our window)
+  lcdWindow(0, 0, 319, 239);
+  lcdCmd(0x2C);
+  gpio_set_level((gpio_num_t)PIN_DC, 1);
+  for (int left = 320 * 240 * 2; left > 0; ) {
+    const int n = min(left, SW * LINES_PER_CHUNK * 2);
+    spi_transaction_t t = {}; t.length = n * 8; t.tx_buffer = fbuf[0];
+    spi_device_polling_transmit(lcd, &t);
+    left -= n;
+  }
+  lcdWindow(X_OFF, Y_OFF, X_OFF + SW - 1, Y_OFF + SH - 1);
+  lcdCmd(0x29); delay(20);                          // DISPON
+  pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, 1);
+}
+static void waitFrame() {
+  spi_transaction_t *done;
+  while (pending) { spi_device_get_trans_result(lcd, &done, portMAX_DELAY); pending--; }
+}
+static void sendFrame(uint16_t *buf) {
+  uint32_t *w = (uint32_t *)buf;   // byte-swap to the panel's big-endian order, two pixels at a time
+  for (int i = 0; i < SW * SH / 2; i++) { const uint32_t v = w[i]; w[i] = ((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF); }
+  waitFrame();
+  lcdCmd(0x2C);
+  gpio_set_level((gpio_num_t)PIN_DC, 1);
+  for (int ch = 0; ch < NCHUNK; ch++) {
+    memset(&ftr[ch], 0, sizeof(spi_transaction_t));
+    ftr[ch].length = SW * LINES_PER_CHUNK * 16;
+    ftr[ch].tx_buffer = buf + ch * SW * LINES_PER_CHUNK;
+    spi_device_queue_trans(lcd, &ftr[ch], portMAX_DELAY);
+    pending++;
+  }
+}
+
+// ---------------- QMI8658C IMU ----------------
+static uint8_t imuAddr = 0;
+static float ex[3] = {1, 0, 0}, ey[3] = {0, -1, 0}, ez[3];   // IMU-frame unit vectors of screen +x/+y, and the normal
+
+static void imuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(imuAddr); Wire.write(reg); Wire.write(val); Wire.endTransmission();
+}
+static bool imuInit() {
+  for (uint8_t a : {0x6B, 0x6A}) {
+    Wire.beginTransmission(a); Wire.write(0x00);
+    if (Wire.endTransmission(false) != 0) continue;
+    Wire.requestFrom(a, (uint8_t)1);
+    if (Wire.available() && Wire.read() == 0x05) { imuAddr = a; break; }
+  }
+  if (!imuAddr) return false;
+  imuWrite(0x60, 0xB0); delay(20);    // soft reset
+  imuWrite(0x02, 0x40);               // CTRL1: address auto-increment, little endian
+  imuWrite(0x03, 0x13);               // CTRL2: accel +-4g, ODR 1 kHz
+  imuWrite(0x06, 0x00);               // CTRL5: no LPF (we filter ourselves)
+  imuWrite(0x08, 0x01);               // CTRL7: accel enable
+  delay(20);
+  return true;
+}
+static bool imuRead(float &ax, float &ay, float &az) {
+  Wire.beginTransmission(imuAddr); Wire.write(0x35);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(imuAddr, (uint8_t)6) != 6) return false;
+  int16_t v[3];
+  for (int i = 0; i < 3; i++) { uint8_t lo = Wire.read(), hi = Wire.read(); v[i] = (int16_t)(lo | (hi << 8)); }
+  ax = v[0] / 8192.0f; ay = v[1] / 8192.0f; az = v[2] / 8192.0f;
+  return true;
+}
+
+// One-Euro filter: heavy smoothing when the board is still, little lag when it moves fast
+struct OneEuro {
+  float x = 0, dx = 0; bool init = false;
+  static float alpha(float cut, float dt) { const float tau = 1 / (6.2832f * cut); return 1 / (1 + tau / dt); }
+  float filter(float v, float dt) {
+    if (!init) { init = true; x = v; dx = 0; return v; }
+    const float d = (v - x) / dt;
+    dx += alpha(EURO_DCUT, dt) * (d - dx);
+    x += alpha(EURO_MINCUT + EURO_BETA * fabsf(dx), dt) * (v - x);
+    return x;
+  }
+};
+
+static void imuTask(void *) {
+  OneEuro fr, fp;
+  uint32_t last = micros();
+  for (;;) {
+    float ax, ay, az;
+    if (imuAddr && imuRead(ax, ay, az)) {
+      rax = ax; ray = ay; raz = az;
+      // gravity = -accel reading. roll = angle of screen +x below horizontal (bank),
+      // pitch = angle of screen +y (towards the bottom edge) below horizontal
+      const float gx = -(ax * ex[0] + ay * ex[1] + az * ex[2]);
+      const float gy = -(ax * ey[0] + ay * ey[1] + az * ey[2]);
+      const float gz = -(ax * ez[0] + ay * ez[1] + az * ez[2]);
+      const float r = atan2f(gx, sqrtf(gy * gy + gz * gz)) * 57.2958f;
+      const float p = atan2f(gy, sqrtf(gx * gx + gz * gz)) * 57.2958f;
+      const uint32_t now = micros();
+      const float dt = fmaxf(0.0005f, (now - last) * 1e-6f); last = now;
+      rollRawDeg = r; pitchRawDeg = p;
+      rollDeg = fr.filter(r, dt); pitchDeg = fp.filter(p, dt);
+    }
+    vTaskDelay(2);
+  }
+}
+
+// ---------------- Screenshot ----------------
+static void dumpFrame(const uint16_t *buf) {   // buf is already big-endian
+  Serial.setTxTimeoutMs(2000);
+  Serial.print("FRAME\n");
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t left = SW * SH * 2;
+  while (left) {
+    const size_t n = Serial.write(p, min(left, (size_t)512));
+    p += n; left -= n;
+    if (!n) { esp_task_wdt_reset(); delay(1); }
+  }
+  Serial.flush();
+  Serial.setTxTimeoutMs(5);
+}
+
+// ---------------- Buttons ----------------
+static bool extFireOk = false;   // external button present and not stuck low
+static inline bool fireDown() {
+  bool d = !digitalRead(PIN_BOOT);
+#if PIN_FIRE_EXT >= 0
+  if (extFireOk && !digitalRead(PIN_FIRE_EXT)) d = true;
+#endif
+  return d;
+}
+
+// ---------------- Setup / loop ----------------
+void setup() {
+  Serial.begin(115200);
+  Serial.setTxTimeoutMs(5);
+  pinMode(PIN_PWR, OUTPUT); digitalWrite(PIN_PWR, 0); delay(30); digitalWrite(PIN_PWR, 1);
+  neopixelWrite(PIN_PIXEL, 0, 0, 0);
+  pinMode(PIN_BOOT, INPUT_PULLUP);
+#if PIN_FIRE_EXT >= 0
+  pinMode(PIN_FIRE_EXT, INPUT_PULLUP);
+#endif
+  delay(50);
+#if PIN_FIRE_EXT >= 0
+  // if the pin reads low the whole time at boot, something is pulling it down: ignore it
+  for (int i = 0; i < 20 && !extFireOk; i++) { extFireOk = digitalRead(PIN_FIRE_EXT); delay(5); }
+#endif
+
+  // screen-axis calibration shared with the tilt-toys builds (read-only)
+  prefs.begin("sand", true);
+  if (prefs.getBytesLength("ex") == sizeof(ex)) { prefs.getBytes("ex", ex, sizeof(ex)); prefs.getBytes("ey", ey, sizeof(ey)); }
+  prefs.end();
+  for (int i = 0; i < 3; i++) { ex[i] = -ex[i]; ey[i] = -ey[i]; }   // our screen is rotated 180 degrees
+  ez[0] = ex[1] * ey[2] - ex[2] * ey[1]; ez[1] = ex[2] * ey[0] - ex[0] * ey[2]; ez[2] = ex[0] * ey[1] - ex[1] * ey[0];
+  prefs.begin("starrift", false);
+  hiScore = prefs.getInt("hi", 0);
+  rollZero = prefs.getFloat("zr", 0); pitchZero = prefs.getFloat("zp", 30);
+  invX = prefs.getBool("ix", false); invY = prefs.getBool("iy", false);
+
+  rngState ^= esp_random();
+  buildIco();
+  initStars();
+  lcdInit();
+
+  Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  const bool ok = imuInit();
+  Serial.printf("STAR RIFT. QMI8658 %s (addr 0x%02X), external FIRE on GPIO %d: %s\n",
+                ok ? "OK" : "NOT FOUND", imuAddr, PIN_FIRE_EXT, extFireOk ? "enabled" : "off");
+  xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 6, nullptr, 0);
+  esp_task_wdt_init(3, true);
+  esp_task_wdt_add(NULL);
+}
+
+void loop() {
+  esp_task_wdt_reset();
+  static uint32_t nextFrame = micros(), lastReport = millis(), frames = 0, renderUs = 0, releaseT = 0;
+  static int cur = 0;
+  static bool wasDown = false;
+
+  const bool down = fireDown();
+  if (down && !wasDown && millis() - releaseT > 30) fireEvt = true;   // debounced press
+  if (!down && wasDown) releaseT = millis();
+  wasDown = down; fireHeld = down;
+
+  while (Serial.available()) {
+    switch (Serial.read()) {
+      case 'p': Serial.printf("accel (%.2f, %.2f, %.2f) roll %.1f (zero %.1f inv %d) pitch %.1f (zero %.1f inv %d)\n",
+                              rax, ray, raz, rollDeg, rollZero, invX, pitchDeg, pitchZero, invY); break;
+      case 'z': rollZero = rollDeg; pitchZero = pitchDeg; Serial.printf("zero = %.1f, %.1f\n", rollZero, pitchZero); break;
+      case 'x': invX = !invX; prefs.putBool("ix", invX); Serial.printf("invert roll = %d\n", invX); break;
+      case 'y': invY = !invY; prefs.putBool("iy", invY); Serial.printf("invert pitch = %d\n", invY); break;
+      case 'a': autoplay = !autoplay; Serial.printf("autoplay = %d\n", autoplay); break;
+      case 'b': fireEvt = true; break;
+      case 'n':
+        if (state == S_SPACE) kills = need;
+        else if (state == S_SURFACE) { dist = phaseLen; memset(tow, 0, sizeof tow); }
+        else if (state == S_CANYON) dist = phaseLen - 300;
+        break;
+      case 'S': waitFrame(); dumpFrame(fbuf[cur ^ 1]); break;
+    }
+  }
+
+  // two fixed game steps per frame, then draw into the free buffer while the other one is on the wire
+  gameStep(); gameStep();
+  const uint32_t t0 = micros();
+  fb = fbuf[cur];
+  render();
+  renderUs += micros() - t0;
+  sendFrame(fb);
+  cur ^= 1;
+  frames++;
+
+  // status LED: fade towards black
+  static int ledDiv = 0;
+  if (++ledDiv >= 2) {
+    ledDiv = 0;
+    static uint8_t lr = 1, lg = 1, lb = 1;
+    const uint8_t r = (uint8_t)ledR, g = (uint8_t)ledG, b = (uint8_t)ledB;
+    if (r != lr || g != lg || b != lb) { neopixelWrite(PIN_PIXEL, r, g, b); lr = r; lg = g; lb = b; }
+    ledR *= 0.85f; ledG *= 0.85f; ledB *= 0.85f;
+  }
+
+  if (millis() - lastReport >= 5000) {
+    lastReport = millis();
+    if (Serial.availableForWrite() >= 120)
+      Serial.printf("%u fps, render %u us | roll %.1f pitch %.1f | state %d wave %d score %d shields %d\n",
+                    frames / 5, frames ? renderUs / frames : 0, rollDeg - rollZero, pitchDeg - pitchZero, state, wave, score, shields);
+    frames = 0; renderUs = 0;
+  }
+
+  // 60 fps pacing
+  nextFrame += FRAME_US;
+  int32_t wait = (int32_t)(nextFrame - micros());
+  if (wait < -FRAME_US * 3) { nextFrame = micros(); wait = 0; }
+  if (wait > 1500) vTaskDelay((wait - 500) / 1000 / portTICK_PERIOD_MS);
+  while ((int32_t)(nextFrame - micros()) > 0) {}
+}
