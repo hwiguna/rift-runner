@@ -6,10 +6,9 @@ ESP32-S3 TFT clone: 240×135 ST7789 + QMI8658C IMU). Hold the board like a handh
 
 ![Title](docs/title.png)
 
-| Space | Surface | Channel |
+| Bridges | Fighters and snowflake bolts | Covered stretch |
 |---|---|---|
-| ![Space](docs/space.png) | ![Surface](docs/surface.png) | ![Channel](docs/channel1.png) |
-| ![Bridge](docs/channel2.png) | ![Channel](docs/channel3.png) | ![Destroyed](docs/vent.png) |
+| ![Bridge](docs/channel1.png) | ![Bolt](docs/channel2.png) | ![Covered](docs/channel3.png) |
 
 You fly from the cockpit: canopy pillars, a dashboard with shields, score and a radar scope
 (green = fighters, orange = bolts, yellow = turrets, red = obstacles, magenta = the vent).
@@ -37,21 +36,18 @@ pio run -t upload
 
 ## The game
 
-Each wave has three phases:
+The whole game is a run down a narrow channel cut into the Citadel. You can't leave it: the
+walls and floor box you in, and some stretches are roofed over.
 
-1. **Space**: Hornet fighters dive at you and fire spinning snowflake bolts while the Citadel,
-   a wire globe in orbital rings, grows ahead. Shoot the fighters. Bolts can be shot down or
-   dodged, since they fly to where you *were*.
-2. **Surface**: skim the Citadel's surface. Steer around the towers (or climb over the short
-   ones) and shoot the yellow turrets on top for points.
-3. **Channel**: race down a narrow channel. **Bridges** cross it low or high: duck under or hop
-   over them. There are also pylons (go around), gates (fly through the window) and half walls.
-   Hornets drop in ahead of you and shoot back, and turrets on the rim fire down. The RANGE
-   readout counts down to the reactor vent in the channel floor. Shoot it as it comes up
-   (follow the chevrons). If you miss, you come around for another run.
+- **Bridges** cross the channel low or high: hop over the low ones, duck under the high ones.
+- **Pylons** (go around), **gates** (fly through the window) and **half walls** (use the open side).
+- **Hornet fighters** drop in ahead of you, weave and fire spinning snowflake bolts. Turrets on the
+  rim fire down too. Shoot the bolts or move out of their path, since they fly to where you *were*.
+- The **RANGE** readout counts down to the reactor vent in the channel floor. Shoot it as it comes
+  up (follow the chevrons). If you miss, you come around for another run.
 
-Destroying the vent gives a bonus and one shield back, then the next wave is faster and
-more aggressive. You start with 6 shields, and any hit costs one.
+Destroying the vent gives a bonus and one shield back, then the next wave is a longer, faster
+run with more obstacles. You start with 6 shields, and any hit costs one.
 
 Serial (115200): `p` print tilt, `z` re-centre, `x` / `y` invert roll / pitch (saved), `a` autopilot,
 `b` FIRE, `n` skip phase, `S` screenshot.

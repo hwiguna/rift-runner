@@ -458,10 +458,11 @@ static void startSurface() {
 }
 static void startCanyon(bool retry) {
   state = scene = S_CANYON; stateT = 0; clearEntities();
-  dist = 0; phaseLen = fminf(3200 + 300 * wave, 5000); nextSpawn = 330; worldSpeed = 1.8f * waveSpeed();
+  dist = 0; phaseLen = fminf(4800 + 400 * wave, 7200); nextSpawn = 250; worldSpeed = 1.8f * waveSpeed();
   mapRX = CAN_W - 5; mapBY = CAN_H / 2; mapRY = CAN_H / 2 - 5;
   coreX = srand1() * (CAN_W - 9); coreY = 0; chanSpawnT = STEP_HZ * 4;
-  if (retry) setBanner("SECOND RUN", "HIT THE VENT", 200); else setBanner("CHANNEL RUN", "SHOOT THE VENT IN THE FLOOR", 220);
+  char a[28]; snprintf(a, sizeof a, "WAVE %d", wave);
+  if (retry) setBanner("SECOND RUN", "HIT THE VENT", 200); else setBanner(a, "SHOOT THE VENT AT THE END", 220);
 }
 static void startBoom() {
   state = scene = S_BOOM; stateT = 0; clearEntities();
@@ -480,7 +481,7 @@ static void newGame() {
   prefs.putFloat("zr", rollZero); prefs.putFloat("zp", pitchZero);
   score = 0; wave = 1; shields = START_SHIELDS; diff = 1;
   memset(deb, 0, sizeof deb); memset(spk, 0, sizeof spk);
-  startSpace();
+  startCanyon(false);   // the whole game is the channel run (space/surface phases are unused)
 }
 
 static void hitPlayer() {
@@ -779,7 +780,7 @@ static void gameStep() {
       while (nextSpawn < phaseLen - 380 && nextSpawn - dist < zFar - 5) {
         spawnObstacle(nextSpawn - dist);
         if (frand() < 0.3f) spawnRimTurret(nextSpawn - dist + 40);
-        nextSpawn += fmaxf(80.0f, 175.0f - 12.0f * wave) + frand() * 60;
+        nextSpawn += fmaxf(70.0f, 150.0f - 10.0f * wave) + frand() * 50;
       }
       for (auto &o : obs) if (o.on) {
         o.z -= worldSpeed;
@@ -829,7 +830,7 @@ static void gameStep() {
       break;
 
     case S_BOOM:
-      if (stateT > 600) { wave++; diff = fminf(1 + 0.15f * (wave - 1), 2.0f); startSpace(); }
+      if (stateT > 600) { wave++; diff = fminf(1 + 0.15f * (wave - 1), 2.0f); startCanyon(false); }
       break;
 
     case S_DEAD:
@@ -939,6 +940,12 @@ static void renderCanyon() {
     line3({-W - 30, H, z}, {-W, H, z}, DIMBLUE, 0.6f); line3({-W, H, z}, {-W, 0, z}, BLUE, 0.9f);
     line3({-W, 0, z}, {W, 0, z}, DIMBLUE, 0.8f);
     line3({W, 0, z}, {W, H, z}, BLUE, 0.9f); line3({W, H, z}, {W + 30, H, z}, DIMBLUE, 0.6f);
+    uint32_t g = (uint32_t)(i / 8) * 2246822519u; g ^= g >> 13;   // covered stretches: a roof over 8 ribs
+    if ((g & 3) == 0 && i / 8 > 0) {
+      line3({-W, H, z}, {W, H, z}, BLUE, 0.9f);
+      for (int k = -1; k <= 1; k += 2) line3({k * W / 3, H, z}, {k * W / 3, H, fminf(z + RIB, zEnd)}, DIMBLUE, 0.8f);
+      line3({-W, H, z}, {-W / 3, H, fminf(z + RIB, zEnd)}, DIMBLUE, 0.4f); line3({W, H, z}, {W / 3, H, fminf(z + RIB, zEnd)}, DIMBLUE, 0.4f);
+    }
     uint32_t h = (uint32_t)i * 2654435761u; h ^= h >> 15;   // wall panels, fixed per rib
     if ((h & 3) != 3) {
       const float x = (h & 4) ? W : -W, y0 = 5 + ((h >> 4) & 15) * 1.4f, y1 = fminf(y0 + 6 + ((h >> 8) & 7) * 1.5f, H - 3);
