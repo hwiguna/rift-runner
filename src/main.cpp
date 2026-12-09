@@ -214,6 +214,58 @@ static void rectZ(float x0, float y0, float x1, float y1, float z, Col c, float 
   line3({x1, y1, z}, {x0, y1, z}, c, in, glow); line3({x0, y1, z}, {x0, y0, z}, c, in, glow);
 }
 
+// ---------------- Hidden-line removal ----------------
+// Solid things are drawn far to near; each one first fills its camera-facing faces with black
+// (erasing whatever is behind it), then draws only the edges of those faces.
+static void fillPoly3(const V3 *in, int n) {   // convex polygon, clipped at the near plane
+  V3 a[12]; int m = 0;
+  for (int i = 0; i < n && m < 11; i++) {
+    const V3 P = in[i], Q = in[(i + 1) % n];
+    const bool pin = P.z >= ZNEAR, qin = Q.z >= ZNEAR;
+    if (pin) a[m++] = P;
+    if (pin != qin) { const float t = (ZNEAR - P.z) / (Q.z - P.z); a[m++] = {P.x + (Q.x - P.x) * t, P.y + (Q.y - P.y) * t, ZNEAR}; }
+  }
+  if (m < 3) return;
+  float sx[12], sy[12], y0 = 1e9f, y1 = -1e9f;
+  for (int i = 0; i < m; i++) { project(a[i].x, a[i].y, a[i].z, sx[i], sy[i]); y0 = fminf(y0, sy[i]); y1 = fmaxf(y1, sy[i]); }
+  const int ya = max(0, (int)ceilf(y0)), yb = min(SH - 1, (int)floorf(y1));
+  for (int y = ya; y <= yb; y++) {
+    float xl = 1e9f, xr = -1e9f;
+    for (int i = 0; i < m; i++) {
+      const int j = (i + 1) % m;
+      if ((sy[i] <= y && sy[j] > y) || (sy[j] <= y && sy[i] > y)) {
+        const float x = sx[i] + (y - sy[i]) * (sx[j] - sx[i]) / (sy[j] - sy[i]);
+        xl = fminf(xl, x); xr = fmaxf(xr, x);
+      }
+    }
+    if (xr < xl) continue;
+    const int xa = max(0, (int)ceilf(xl)), xb = min(SW - 1, (int)floorf(xr));
+    if (xb >= xa) memset(fb + y * SW + xa, 0, (xb - xa + 1) * 2);
+  }
+}
+static void fillQuad(V3 a, V3 b, V3 c, V3 d) { const V3 q[4] = {a, b, c, d}; fillPoly3(q, 4); }
+
+static const uint8_t BOX_E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+// returns the visible-face mask (bit 2*axis + side) so callers can decorate visible faces
+static uint8_t solidBox(float x0, float y0, float z0, float x1, float y1, float z1, Col c, float in, bool glow = false) {
+  V3 p[8];
+  for (int i = 0; i < 8; i++) p[i] = {(i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0};
+  const float lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1}, cam[3] = {camX, camY, 0};
+  uint8_t vis = 0;
+  for (int k = 0; k < 3; k++) { if (cam[k] < lo[k]) vis |= 1 << (k * 2); if (cam[k] > hi[k]) vis |= 1 << (k * 2 + 1); }
+  for (int k = 0; k < 3; k++) for (int sd = 0; sd < 2; sd++) if (vis & (1 << (k * 2 + sd))) {
+    const int u = (k + 1) % 3, v = (k + 2) % 3, b = sd << k;
+    fillQuad(p[b], p[b | (1 << u)], p[b | (1 << u) | (1 << v)], p[b | (1 << v)]);
+  }
+  for (auto &e : BOX_E) {
+    const int a = e[0], d = a ^ e[1];
+    bool show = false;
+    for (int k = 0; k < 3 && !show; k++) if (!(d & (1 << k))) show = vis & (1 << (k * 2 + ((a >> k) & 1)));
+    if (show) line3(p[a], p[e[1]], c, in, glow);
+  }
+  return vis;
+}
+
 // ---------------- Models ----------------
 // Hornet fighter: a diamond-section body with two forward pincer blades and twin tail fins, nose +z
 static const float WRAITH_V[][3] = {{0, 0, 4}, {-1.5f, 0, 0}, {1.5f, 0, 0}, {0, 1.2f, 0}, {0, -1.2f, 0}, {0, 0, -3},
@@ -223,6 +275,11 @@ static const uint8_t WRAITH_E[][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 3}, {3
                                       {3, 11}, {11, 5}};
 #define WRAITH_NV 12
 #define WRAITH_NE 22
+// faces for hidden-line removal: 8 closed body faces, then the blades and fins (two-sided)
+static const uint8_t WRAITH_T[][3] = {{0, 1, 3}, {0, 3, 2}, {0, 2, 4}, {0, 4, 1}, {5, 3, 1}, {5, 2, 3}, {5, 4, 2}, {5, 1, 4},
+                                      {1, 6, 7}, {2, 8, 9}, {3, 10, 5}, {3, 11, 5}};
+#define WRAITH_NT 12
+#define WRAITH_BODY 8
 // icosahedron (built at startup; unused by the Citadel, kept for reference shapes)
 static float ICO_V[12][3];
 static uint8_t ICO_E[30][2];
@@ -458,7 +515,7 @@ static void startSurface() {
 }
 static void startCanyon(bool retry) {
   state = scene = S_CANYON; stateT = 0; clearEntities();
-  dist = 0; phaseLen = fminf(4800 + 400 * wave, 7200); nextSpawn = 250; worldSpeed = 1.8f * waveSpeed();
+  dist = 0; phaseLen = fminf(4800 + 400 * wave, 7200); nextSpawn = 250; worldSpeed = fminf(1.1f + 0.12f * (wave - 1), 2.2f);   // gentle first run, faster each wave
   mapRX = CAN_W - 5; mapBY = CAN_H / 2; mapRY = CAN_H / 2 - 5;
   coreX = srand1() * (CAN_W - 9); coreY = 0; chanSpawnT = STEP_HZ * 4;
   char a[28]; snprintf(a, sizeof a, "WAVE %d", wave);
@@ -506,7 +563,7 @@ static void fireBolt(V3 from, float closing) {
 static void enemyPos(Enemy &e) {
   if (e.chan) {   // channel Hornets fly with you, weaving ahead; they drop in from above and climb out
     e.p.x = e.ax * sinf(e.wx * e.t + e.phx);
-    e.p.y = CAN_H * 0.62f + e.ay * sinf(e.wy * e.t + e.phy) + e.enter * 0.25f + e.leave * 0.6f;
+    e.p.y = CAN_H * 0.62f + e.ay * sinf(e.wy * e.t + e.phy);
     e.p.z = 115 + 45 * sinf(e.wz * e.t) + e.enter + e.leave;
     return;
   }
@@ -715,7 +772,7 @@ static void gameStep() {
     b.p.x += b.v.x; b.p.y += b.v.y; b.p.z += b.v.z; b.spin += 0.15f;
     if (b.p.z <= 0.5f) {
       b.on = false;
-      if (fabsf(b.p.x - camX) < 5 && fabsf(b.p.y - camY) < 5) hitPlayer();
+      if (fabsf(b.p.x - camX) < 5 && fabsf(b.p.y - camY) < 5) { if (invulT == 0) Serial.println("hit: bolt"); hitPlayer(); }
     }
   }
 
@@ -779,14 +836,14 @@ static void gameStep() {
       dist += worldSpeed;
       while (nextSpawn < phaseLen - 380 && nextSpawn - dist < zFar - 5) {
         spawnObstacle(nextSpawn - dist);
-        if (frand() < 0.3f) spawnRimTurret(nextSpawn - dist + 40);
+        if (frand() < fminf(0.15f + 0.05f * wave, 0.35f)) spawnRimTurret(nextSpawn - dist + 40);
         nextSpawn += fmaxf(70.0f, 150.0f - 10.0f * wave) + frand() * 50;
       }
       for (auto &o : obs) if (o.on) {
         o.z -= worldSpeed;
         if (!o.checked && o.z < 0.5f) {
           o.checked = true;
-          if (obstHits(o)) { hitPlayer(); sparks({camX, camY, 4}, ORANGE, 30, 0.6f); }
+          if (obstHits(o)) { if (invulT == 0) Serial.printf("hit: obstacle type %d (ship %.1f, %.1f)\n", o.type, camX, camY); hitPlayer(); sparks({camX, camY, 4}, ORANGE, 30, 0.6f); }
         }
         if (o.z < -8) o.on = false;
       }
@@ -812,7 +869,7 @@ static void gameStep() {
         if (e.leave > 200) { e.on = false; continue; }
         if (e.leave == 0 && e.enter == 0 && --e.fireCool <= 0) {
           fireBolt(e.p, 1.3f * waveSpeed());
-          e.fireCool = (int)((140 + xr() % 160) / diff);
+          e.fireCool = (int)((200 + xr() % 200) / diff);
         }
       }
       if (state == S_CANYON && coreZ() < 3) {
@@ -840,11 +897,35 @@ static void gameStep() {
 }
 
 // ---------------- Rendering ----------------
-static void drawWraith(const Enemy &e, Col c, float in) {
-  drawModel(WRAITH_V, WRAITH_NV, WRAITH_E, WRAITH_NE, e.p, enemyRot(e), 1, c, in);
+static void drawWraith(const Enemy &e, Col c, float in) {   // solid: fill visible faces, draw their edges
+  V3 t[WRAITH_NV]; xformModel(WRAITH_V, WRAITH_NV, e.p, enemyRot(e), 1, t);
+  bool vis[WRAITH_NT];
+  for (int i = 0; i < WRAITH_NT; i++) {
+    const V3 A = t[WRAITH_T[i][0]], B = t[WRAITH_T[i][1]], C = t[WRAITH_T[i][2]];
+    if (i >= WRAITH_BODY) { vis[i] = true; }
+    else {
+      const V3 u = {B.x - A.x, B.y - A.y, B.z - A.z}, w = {C.x - A.x, C.y - A.y, C.z - A.z};
+      V3 nrm = {u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x};
+      const V3 g = {(A.x + B.x + C.x) / 3, (A.y + B.y + C.y) / 3, (A.z + B.z + C.z) / 3};
+      if (nrm.x * (g.x - e.p.x) + nrm.y * (g.y - e.p.y) + nrm.z * (g.z - e.p.z) < 0) nrm = {-nrm.x, -nrm.y, -nrm.z};
+      vis[i] = nrm.x * (camX - g.x) + nrm.y * (camY - g.y) + nrm.z * (0 - g.z) > 0;
+    }
+    if (vis[i]) { const V3 q[3] = {A, B, C}; fillPoly3(q, 3); }
+  }
+  for (int k = 0; k < WRAITH_NE; k++) {
+    const int a = WRAITH_E[k][0], b = WRAITH_E[k][1];
+    bool show = false;
+    for (int i = 0; i < WRAITH_NT && !show; i++) {
+      const uint8_t *f = WRAITH_T[i];
+      show = vis[i] && (f[0] == a || f[1] == a || f[2] == a) && (f[0] == b || f[1] == b || f[2] == b);
+    }
+    if (show) line3(t[a], t[b], c, in);
+  }
 }
-static void drawBolts() {   // spinning snowflakes: six spokes, each with a pair of side branches
-  for (auto &b : bolts) if (b.on && b.p.z > ZNEAR) {
+static void drawBolt(const Bolt &b);
+static void drawBolts() { for (auto &b : bolts) if (b.on) drawBolt(b); }
+static void drawBolt(const Bolt &b) {   // spinning snowflake: six spokes, each with a pair of side branches
+  if (b.p.z > ZNEAR) {
     float sx, sy; project(b.p.x, b.p.y, b.p.z, sx, sy);
     const float r = clampf(FOC * 2.4f / b.p.z, 1.5f, 30), in = b.p.z > 300 ? 0.7f : 1.25f;
     for (int k = 0; k < 6; k++) {
@@ -864,17 +945,16 @@ static void drawBolts() {   // spinning snowflakes: six spokes, each with a pair
     }
   }
 }
-static void drawTowers() {
+static void drawTower(const Tower &t) {
   const float blink = 0.8f + 0.4f * ((gameT / 10) & 1);
-  for (auto &t : tow) if (t.on) {
-    if (t.body) box3(t.x - t.hw, 0, t.z, t.x + t.hw, t.h, t.z + 2 * t.hw, CYAN, 0.9f);
-    if (t.turret) {
-      const float q = t.hw * 0.5f;
-      box3(t.x - q, t.h, t.z + t.hw - q, t.x + q, t.h + 3, t.z + t.hw + q, YELLOW, blink);
-      line3({t.x, t.h + 1.5f, t.z + t.hw - q}, {t.x + (camX - t.x) * 0.05f, t.h + 1.5f, t.z + t.hw - q - 4}, YELLOW, blink);
-    }
+  if (t.body) solidBox(t.x - t.hw, 0, t.z, t.x + t.hw, t.h, t.z + 2 * t.hw, CYAN, 0.9f);
+  if (t.turret) {
+    const float q = t.hw * 0.5f;
+    solidBox(t.x - q, t.h, t.z + t.hw - q, t.x + q, t.h + 3, t.z + t.hw + q, YELLOW, blink);
+    line3({t.x, t.h + 1.5f, t.z + t.hw - q}, {t.x + (camX - t.x) * 0.05f, t.h + 1.5f, t.z + t.hw - q - 4}, YELLOW, blink);
   }
 }
+static void drawTowers() { for (auto &t : tow) if (t.on) drawTower(t); }
 
 static void renderSpace() {
   drawStars3D();
@@ -899,17 +979,19 @@ static void renderSurface() {
 static void drawObstacle(const Obst &o) {
   const float W = CAN_W, H = CAN_H, z = o.z, pulse = 1.0f + 0.25f * sinf(gameT * 0.15f);
   switch (o.type) {
-    case O_BEAM: {   // bridge: deck box with a zig-zag truss on its face
-      box3(-W, o.a, z, W, o.a + 5, z + 3, RED, pulse, true);
-      for (int i = 0; i < 8; i++) {
+    case O_BEAM: {   // bridge: solid deck with a zig-zag truss on its front face
+      const uint8_t vis = solidBox(-W, o.a, z, W, o.a + 5, z + 3, RED, pulse, true);
+      if (vis & (1 << 4)) for (int i = 0; i < 8; i++) {
         const float x0 = -W + i * (2 * W / 8), x1 = x0 + W / 8;
         line3({x0, o.a, z}, {x1, o.a + 5, z}, ORANGE, 0.8f); line3({x1, o.a + 5, z}, {x0 + 2 * W / 8, o.a, z}, ORANGE, 0.8f);
       }
       break;
     }
-    case O_PYLON: box3(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true); break;
-    case O_GATE: {
+    case O_PYLON: solidBox(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true); break;
+    case O_GATE: {   // a solid wall with a window: fill around the window, then outline it
       const float x0 = o.a - GATE_X, x1 = o.a + GATE_X, y0 = o.b - GATE_Y, y1 = o.b + GATE_Y;
+      fillQuad({-W, 0, z}, {x0, 0, z}, {x0, H, z}, {-W, H, z}); fillQuad({x1, 0, z}, {W, 0, z}, {W, H, z}, {x1, H, z});
+      fillQuad({x0, 0, z}, {x1, 0, z}, {x1, y0, z}, {x0, y0, z}); fillQuad({x0, y1, z}, {x1, y1, z}, {x1, H, z}, {x0, H, z});
       rectZ(-W, 0, W, H, z, ORANGE, 0.9f);
       rectZ(x0, y0, x1, y1, z, ORANGE, pulse, true); rectZ(x0, y0, x1, y1, z + 3, ORANGE, 0.6f);
       line3({x0, y0, z}, {x0, y0, z + 3}, ORANGE, 0.6f); line3({x1, y0, z}, {x1, y0, z + 3}, ORANGE, 0.6f);
@@ -920,26 +1002,34 @@ static void drawObstacle(const Obst &o) {
     }
     default: {
       const float x0 = o.a < 0 ? -W : -1, x1 = o.a < 0 ? 1 : W;
-      box3(x0, 0, z, x1, H, z + 3, RED, pulse, true);
-      line3({x0, 0, z}, {x1, H, z}, RED, 0.7f); line3({x0, H, z}, {x1, 0, z}, RED, 0.7f);
+      const uint8_t vis = solidBox(x0, 0, z, x1, H, z + 3, RED, pulse, true);
+      if (vis & (1 << 4)) { line3({x0, 0, z}, {x1, H, z}, RED, 0.7f); line3({x0, H, z}, {x1, 0, z}, RED, 0.7f); }
     }
   }
 }
 static void renderCanyon() {
   drawSky(DIMBLUE);
   const float W = CAN_W, H = CAN_H, ez = coreZ(), zEnd = zFar;
-  // long edges of the channel and the surface beyond its rims
+  // the walls and floor are solid: they hide the stars below the rims
+  fillQuad({-W, 0, ZNEAR}, {-W, H, ZNEAR}, {-W, H, zEnd}, {-W, 0, zEnd});
+  fillQuad({W, 0, ZNEAR}, {W, H, ZNEAR}, {W, H, zEnd}, {W, 0, zEnd});
+  fillQuad({-W, 0, ZNEAR}, {W, 0, ZNEAR}, {W, 0, zEnd}, {-W, 0, zEnd});
+  const int i0 = (int)ceilf((dist + ZNEAR) / RIB) - 1;
+  for (int i = i0; i * RIB - dist < zEnd; i++) {   // roofed stretches are solid too
+    uint32_t g = (uint32_t)(i / 8) * 2246822519u; g ^= g >> 13;
+    if ((g & 3) == 0 && i / 8 > 0) { const float z = i * RIB - dist, z1 = fminf(z + RIB, zEnd); fillQuad({-W, H, z}, {W, H, z}, {W, H, z1}, {-W, H, z1}); }
+  }
+  // long edges of the channel
   line3({-W, H, ZNEAR}, {-W, H, zEnd}, BLUE, 1.0f); line3({W, H, ZNEAR}, {W, H, zEnd}, BLUE, 1.0f);
   line3({-W, 0, ZNEAR}, {-W, 0, zEnd}, BLUE, 0.8f); line3({W, 0, ZNEAR}, {W, 0, zEnd}, BLUE, 0.8f);
   line3({-W, H / 2, ZNEAR}, {-W, H / 2, zEnd}, DIMBLUE, 0.6f); line3({W, H / 2, ZNEAR}, {W, H / 2, zEnd}, DIMBLUE, 0.6f);
-  line3({-W - 30, H, ZNEAR}, {-W - 30, H, zEnd}, DIMBLUE, 0.6f); line3({W + 30, H, ZNEAR}, {W + 30, H, zEnd}, DIMBLUE, 0.6f);
   line3({0, 0, ZNEAR}, {0, 0, zEnd}, DIMBLUE, 0.4f);
-  for (int i = (int)ceilf((dist + ZNEAR) / RIB); ; i++) {
+  for (int i = i0; ; i++) {
     const float z = i * RIB - dist;
     if (z > zEnd) break;
-    line3({-W - 30, H, z}, {-W, H, z}, DIMBLUE, 0.6f); line3({-W, H, z}, {-W, 0, z}, BLUE, 0.9f);
+    line3({-W, H, z}, {-W, 0, z}, BLUE, 0.9f);
     line3({-W, 0, z}, {W, 0, z}, DIMBLUE, 0.8f);
-    line3({W, 0, z}, {W, H, z}, BLUE, 0.9f); line3({W, H, z}, {W + 30, H, z}, DIMBLUE, 0.6f);
+    line3({W, 0, z}, {W, H, z}, BLUE, 0.9f);
     uint32_t g = (uint32_t)(i / 8) * 2246822519u; g ^= g >> 13;   // covered stretches: a roof over 8 ribs
     if ((g & 3) == 0 && i / 8 > 0) {
       line3({-W, H, z}, {W, H, z}, BLUE, 0.9f);
@@ -970,10 +1060,20 @@ static void renderCanyon() {
       line3({coreX - 4, y, cz - 3}, {coreX, y, cz + 2}, MAGENTA, 0.5f); line3({coreX, y, cz + 2}, {coreX + 4, y, cz - 3}, MAGENTA, 0.5f);
     }
   }
-  for (auto &o : obs) if (o.on) drawObstacle(o);
-  for (auto &e : en) if (e.on) drawWraith(e, GREEN, 1.1f);
-  drawTowers();
-  drawBolts();
+  // everything in the channel, far to near, so nearer solids hide what's behind them
+  struct Item { float z; uint8_t kind, idx; };
+  Item it[MAXOBS + MAXEN + MAXBOLT + MAXTOW]; int n = 0;
+  for (int i = 0; i < MAXOBS; i++) if (obs[i].on) it[n++] = {obs[i].z, 0, (uint8_t)i};
+  for (int i = 0; i < MAXEN; i++) if (en[i].on) it[n++] = {en[i].p.z, 1, (uint8_t)i};
+  for (int i = 0; i < MAXBOLT; i++) if (bolts[i].on) it[n++] = {bolts[i].p.z, 2, (uint8_t)i};
+  for (int i = 0; i < MAXTOW; i++) if (tow[i].on) it[n++] = {tow[i].z, 3, (uint8_t)i};
+  for (int i = 1; i < n; i++) { const Item v = it[i]; int j = i - 1; while (j >= 0 && it[j].z < v.z) { it[j + 1] = it[j]; j--; } it[j + 1] = v; }
+  for (int i = 0; i < n; i++) switch (it[i].kind) {
+    case 0: drawObstacle(obs[it[i].idx]); break;
+    case 1: drawWraith(en[it[i].idx], GREEN, 1.1f); break;
+    case 2: drawBolt(bolts[it[i].idx]); break;
+    default: drawTower(tow[it[i].idx]); break;
+  }
 }
 static void renderBoom() {
   drawStars3D();

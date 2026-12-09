@@ -47,7 +47,7 @@ walls and floor box you in, and some stretches are roofed over.
   up (follow the chevrons). If you miss, you come around for another run.
 
 Destroying the vent gives a bonus and one shield back, then the next wave is a longer, faster
-run with more obstacles. You start with 6 shields, and any hit costs one.
+run with more obstacles. The first run is deliberately slow so you can learn the controls. You start with 6 shields, and any hit costs one.
 
 Serial (115200): `p` print tilt, `z` re-centre, `x` / `y` invert roll / pitch (saved), `a` autopilot,
 `b` FIRE, `n` skip phase, `S` screenshot.
@@ -63,6 +63,11 @@ python tools/screenshot.py COM13 shot.png        # optional 3rd arg: commands to
 - Everything is drawn as anti-aliased (Xiaolin Wu) lines **added** onto a black screen with
   saturation, so lines that cross or overlap get brighter, like on a vector CRT. Important things
   (bolts, obstacles, lasers, titles) also get a soft 1-pixel glow, and distant lines are dimmer.
+- Hidden-line removal: the channel walls, floor and roofed stretches are solid, and everything in
+  the channel is drawn far to near. Each solid thing (bridges, pylons, walls, gates, fighters,
+  turrets) first fills its camera-facing faces with black, which erases whatever is behind it,
+  then draws only the edges of those faces. You can't see through obstacles, and you can tell
+  which side of a bridge is the gap.
 - Simple 3D pipeline: camera at the ship looking down +z, near-plane clipping, screen clipping,
   and a slight bank when you move sideways. The text uses a stroke font, so it's vector too. The dashboard area is blanked before the
   instruments are drawn, so the world doesn't show through it.
