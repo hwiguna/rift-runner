@@ -6,9 +6,11 @@ ESP32-S3 TFT clone: 240×135 ST7789 + QMI8658C IMU). Hold the board like a handh
 
 ![Title](docs/title.png)
 
-| Bridges | Fighters and snowflake bolts | Covered stretch |
-|---|---|---|
-| ![Bridge](docs/channel1.png) | ![Bolt](docs/channel2.png) | ![Covered](docs/channel3.png) |
+| Gates: fly through the window | Half walls and pylons |
+|---|---|
+| ![Gate](docs/gate.png) | ![Half wall](docs/halfwall.png) |
+| **Bridges and Hornets** | **Level complete** |
+| ![Bridge and a Hornet going down](docs/hornet.png) | ![Level complete fireworks](docs/levelup.png) |
 
 You fly from the cockpit: canopy pillars, a dashboard with shields, score and a radar scope
 (green = fighters, orange = bolts, yellow = turrets, red = obstacles, magenta = the vent).
