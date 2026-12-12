@@ -213,6 +213,40 @@ static void rectZ(float x0, float y0, float x1, float y1, float z, Col c, float 
   line3({x0, y0, z}, {x1, y0, z}, c, in, glow); line3({x1, y0, z}, {x1, y1, z}, c, in, glow);
   line3({x1, y1, z}, {x0, y1, z}, c, in, glow); line3({x0, y1, z}, {x0, y0, z}, c, in, glow);
 }
+// Honeycomb plating inside a rectangle at depth z. The flat-topped hexes sit on one fixed world
+// grid, so neighbouring rectangles (the four pieces of a gate around its window) join seamlessly.
+// Each hex draws only its three upper edges; its neighbours supply the rest, so no edge is drawn twice.
+#define HEX_R 4.0f
+static void hexRectZ(float x0, float y0, float x1, float y1, float z, Col c, float in) {
+  if (x1 <= x0 || y1 <= y0 || z < ZNEAR) return;
+  const float px = FOC * HEX_R / z;          // hex radius on screen; too small just turns to mush
+  in *= clampf((px - 2.5f) / 1.5f, 0, 1);    // fade the pattern in as the wall comes closer
+  if (in < 0.03f) return;
+  const float dx = 1.5f * HEX_R, hh = 0.8660254f * HEX_R;   // column step, half hex height
+  static const float VX[4] = {1, 0.5f, -0.5f, -1}, VY[4] = {0, 0.8660254f, 0.8660254f, 0};
+  const int c0 = (int)floorf((x0 - HEX_R) / dx), c1 = (int)ceilf((x1 + HEX_R) / dx);
+  for (int col = c0; col <= c1; col++) {
+    const float cx = col * dx, oy = (col & 1) ? hh : 0;
+    const int r0 = (int)floorf((y0 - hh - oy) / (2 * hh)), r1 = (int)ceilf((y1 + hh - oy) / (2 * hh));
+    for (int row = r0; row <= r1; row++) {
+      const float cy = row * 2 * hh + oy;
+      for (int k = 0; k < 3; k++) {   // edge from vertex k to k+1, clipped to the rectangle
+        float ax = cx + HEX_R * VX[k], ay = cy + HEX_R * VY[k], bx = cx + HEX_R * VX[k + 1], by = cy + HEX_R * VY[k + 1];
+        const float ex = bx - ax, ey = by - ay, p[4] = {-ex, ex, -ey, ey}, q[4] = {ax - x0, x1 - ax, ay - y0, y1 - ay};
+        float t0 = 0, t1 = 1; bool out = false;
+        for (int i = 0; i < 4 && !out; i++) {
+          if (p[i] == 0) { out = q[i] < 0; continue; }
+          const float t = q[i] / p[i];
+          if (p[i] < 0) { if (t > t1) out = true; else if (t > t0) t0 = t; }
+          else { if (t < t0) out = true; else if (t < t1) t1 = t; }
+        }
+        if (out || t1 - t0 < 1e-3f) continue;
+        bx = ax + ex * t1; by = ay + ey * t1; ax += ex * t0; ay += ey * t0;
+        line3({ax, ay, z}, {bx, by, z}, c, in);
+      }
+    }
+  }
+}
 
 // ---------------- Hidden-line removal ----------------
 // Solid things are drawn far to near; each one first fills its camera-facing faces with black
@@ -492,7 +526,15 @@ static void flashLed(Col c, float k) { ledR = c.r * k; ledG = c.g * k; ledB = c.
 static void setBanner(const char *a, const char *b, int t) {
   snprintf(banner1, sizeof banner1, "%s", a); snprintf(banner2, sizeof banner2, "%s", b); bannerT = t;
 }
-static float waveSpeed() { return fminf(1.0f + 0.08f * (wave - 1), 1.6f); }
+// ---------------- Levels ----------------
+// `wave` is the level number. Everything that gets harder from level to level is set here.
+static float waveSpeed() { return fminf(0.8f + 0.1f * (wave - 1), 1.6f); }        // enemy bolt speed factor
+static float levelSpeed() { return fminf(0.7f + 0.15f * (wave - 1), 2.2f); }      // flying speed in the channel
+static float levelLen() { return fminf(3200.0f + 500.0f * (wave - 1), 7200.0f); } // channel length (~35-40 s a level)
+static float levelGap() { return fmaxf(70.0f, 190.0f - 15.0f * (wave - 1)); }     // spacing between obstacles
+static float levelDiff() { return fminf(0.7f + 0.15f * (wave - 1), 2.0f); }       // enemy fire rate factor
+static float levelTurrets() { return wave < 2 ? 0.0f : fminf(0.05f * wave, 0.35f); }   // rim turret chance
+static int levelHornets() { return wave < 2 ? 1 : min(3, 1 + wave / 2); }          // Hornets in the air at once
 static void clearEntities() {
   memset(en, 0, sizeof en); memset(bolts, 0, sizeof bolts); memset(tow, 0, sizeof tow); memset(obs, 0, sizeof obs);
 }
@@ -515,16 +557,57 @@ static void startSurface() {
 }
 static void startCanyon(bool retry) {
   state = scene = S_CANYON; stateT = 0; clearEntities();
-  dist = 0; phaseLen = fminf(4800 + 400 * wave, 7200); nextSpawn = 250; worldSpeed = fminf(1.1f + 0.12f * (wave - 1), 2.2f);   // gentle first run, faster each wave
+  dist = 0; phaseLen = levelLen(); nextSpawn = 250; worldSpeed = levelSpeed(); diff = levelDiff();
   mapRX = CAN_W - 5; mapBY = CAN_H / 2; mapRY = CAN_H / 2 - 5;
   coreX = srand1() * (CAN_W - 9); coreY = 0; chanSpawnT = STEP_HZ * 4;
-  char a[28]; snprintf(a, sizeof a, "WAVE %d", wave);
+  char a[28]; snprintf(a, sizeof a, "LEVEL %d", wave);
   if (retry) setBanner("SECOND RUN", "HIT THE VENT", 200); else setBanner(a, "SHOOT THE VENT AT THE END", 220);
+}
+// level-complete fireworks: each rocket climbs from the bottom of the screen, then bursts into streaks
+struct Firework { bool on; float x0, x, y; int t; Col c, c2; float r, spin; };
+static Firework fw[8];
+static bool shieldGained = false;
+#define FW_RISE 28            // steps a rocket climbs before it bursts
+#define FW_LIFE 110           // steps a burst lasts after that
+#define BOOM_LEN 780          // level-complete sequence length in steps (6.5 s)
+#define BOOM_NEXT 480         // when "GET READY / LEVEL n" replaces the score lines
+static void launchFirework() {
+  static const Col pal[] = {YELLOW, CYAN, MAGENTA, GREEN, ORANGE, WHITE, PURPLE, RED};
+  for (auto &f : fw) if (!f.on) {
+    f.on = true; f.t = 0; f.x = 30 + frand() * (SW - 60); f.x0 = f.x + srand1() * 25; f.y = 22 + frand() * 50;
+    f.c = pal[xr() % 8]; f.c2 = pal[xr() % 8]; f.r = 18 + frand() * 16; f.spin = frand() * 6.2832f;
+    return;
+  }
+}
+static void stepFireworks() {
+  for (auto &f : fw) if (f.on) {
+    if (++f.t == FW_RISE) flashLed(f.c, 0.7f);   // the status LED pops with each burst
+    if (f.t > FW_RISE + FW_LIFE) f.on = false;
+  }
+}
+static void drawFireworks() {
+  for (auto &f : fw) if (f.on) {
+    if (f.t < FW_RISE) {   // rocket: a short bright trail climbing towards the burst point
+      const float u = (float)f.t / FW_RISE, e = 1 - (1 - u) * (1 - u);
+      const float x = f.x0 + (f.x - f.x0) * e, y = SH + 4 + (f.y - SH - 4) * e;
+      line2(x, y, x - (f.x - f.x0) * 0.08f, y + 7, f.c, 0.9f, true);
+      continue;
+    }
+    const float t = f.t - FW_RISE, k = 1 - t / FW_LIFE;            // k: 1 at the burst, 0 when gone
+    const float rad = f.r * (1 - expf(-t / 14.0f)), drop = 0.0018f * t * t;
+    for (int i = 0; i < 20; i++) {
+      const float a = f.spin + i * (6.2832f / 20), ca = cosf(a), sa = sinf(a);
+      const float r1 = rad * (i & 1 ? 0.8f : 1.0f), r0 = r1 * 0.72f;
+      line2(f.x + ca * r0, f.y + sa * r0 + drop * 0.7f, f.x + ca * r1, f.y + sa * r1 + drop, (i & 1) ? f.c2 : f.c, 1.2f * k, t < 20);
+    }
+  }
 }
 static void startBoom() {
   state = scene = S_BOOM; stateT = 0; clearEntities();
   bonus = 5000 * wave + 1000 * shields; score += bonus;
+  shieldGained = shields < MAX_SHIELDS;
   shields = min(MAX_SHIELDS, shields + 1);
+  memset(fw, 0, sizeof fw);
   worldSpeed = 0; starSpeed = 0.5f; camX = camY = 0; whiteT = 40;
   sparks({0, 0, 240}, ORANGE, 90, 3.0f); sparks({0, 0, 240}, YELLOW, 60, 2.0f);
   flashLed(WHITE, 0.9f);
@@ -536,7 +619,7 @@ static void toTitle() {
 static void newGame() {
   rollZero = rollDeg; pitchZero = pitchDeg;          // the current grip becomes the centre
   prefs.putFloat("zr", rollZero); prefs.putFloat("zp", pitchZero);
-  score = 0; wave = 1; shields = START_SHIELDS; diff = 1;
+  score = 0; wave = 1; shields = START_SHIELDS; diff = levelDiff();
   memset(deb, 0, sizeof deb); memset(spk, 0, sizeof spk);
   startCanyon(false);   // the whole game is the channel run (space/surface phases are unused)
 }
@@ -619,7 +702,11 @@ static void spawnObstacle(float z) {
   if (!o) return;
   const float xMin = -mapRX, xMax = mapRX, yMin = mapBY - mapRY, yMax = mapBY + mapRY;
   const uint32_t roll = xr() % 10;
-  o->on = true; o->checked = false; o->z = z; o->type = roll < 5 ? O_BEAM : roll < 7 ? O_PYLON : roll < 8 ? O_GATE : O_HALF;
+  // the mix gets harder by level: no gates on level 1, a few from level 2, more from level 4
+  o->on = true; o->checked = false; o->z = z;
+  if (wave <= 1)      o->type = roll < 4 ? O_BEAM : roll < 7 ? O_PYLON : O_HALF;
+  else if (wave <= 3) o->type = roll < 5 ? O_BEAM : roll < 7 ? O_PYLON : roll < 8 ? O_GATE : O_HALF;
+  else                o->type = roll < 4 ? O_BEAM : roll < 6 ? O_PYLON : roll < 8 ? O_GATE : O_HALF;
   o->sx = o->sy = 999;
   switch (o->type) {
     case O_BEAM: {   // bridge across the channel: duck under it or hop over it
@@ -836,8 +923,8 @@ static void gameStep() {
       dist += worldSpeed;
       while (nextSpawn < phaseLen - 380 && nextSpawn - dist < zFar - 5) {
         spawnObstacle(nextSpawn - dist);
-        if (frand() < fminf(0.15f + 0.05f * wave, 0.35f)) spawnRimTurret(nextSpawn - dist + 40);
-        nextSpawn += fmaxf(70.0f, 150.0f - 10.0f * wave) + frand() * 50;
+        if (frand() < levelTurrets()) spawnRimTurret(nextSpawn - dist + 40);
+        nextSpawn += levelGap() + frand() * 50;
       }
       for (auto &o : obs) if (o.on) {
         o.z -= worldSpeed;
@@ -859,7 +946,7 @@ static void gameStep() {
       if (coreZ() > 700 && --chanSpawnT <= 0) {
         chanSpawnT = (int)((STEP_HZ * 4 + xr() % (STEP_HZ * 3)) / diff);
         int n = 0; for (auto &e : en) n += e.on;
-        if (n < min(3, 1 + wave / 2)) for (auto &e : en) if (!e.on) { spawnChanEnemy(e); break; }
+        if (n < levelHornets()) for (auto &e : en) if (!e.on) { spawnChanEnemy(e); break; }
       }
       for (auto &e : en) if (e.on) {
         e.prev = e.p; e.t += 1;
@@ -887,7 +974,9 @@ static void gameStep() {
       break;
 
     case S_BOOM:
-      if (stateT > 600) { wave++; diff = fminf(1 + 0.15f * (wave - 1), 2.0f); startCanyon(false); }
+      stepFireworks();
+      if (stateT >= 70 && stateT < BOOM_LEN - 150 && stateT % 26 == 0) launchFirework();
+      if (stateT > BOOM_LEN) { wave++; startCanyon(false); }   // startCanyon sets the new level's difficulty
       break;
 
     case S_DEAD:
@@ -987,15 +1076,23 @@ static void drawObstacle(const Obst &o) {
       }
       break;
     }
-    case O_PYLON: solidBox(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true); break;
+    case O_PYLON: {  // column with honeycomb plating on its front
+      const uint8_t vis = solidBox(o.a - 3.5f, 0, z, o.a + 3.5f, H, z + 3, RED, pulse, true);
+      if (vis & (1 << 4)) hexRectZ(o.a - 3.5f, 0, o.a + 3.5f, H, z, ORANGE, 0.5f);
+      break;
+    }
     case O_GATE: {   // a solid wall with a window: fill around the window, then outline it
       const float x0 = o.a - GATE_X, x1 = o.a + GATE_X, y0 = o.b - GATE_Y, y1 = o.b + GATE_Y;
       fillQuad({-W, 0, z}, {x0, 0, z}, {x0, H, z}, {-W, H, z}); fillQuad({x1, 0, z}, {W, 0, z}, {W, H, z}, {x1, H, z});
       fillQuad({x0, 0, z}, {x1, 0, z}, {x1, y0, z}, {x0, y0, z}); fillQuad({x0, y1, z}, {x1, y1, z}, {x1, H, z}, {x0, H, z});
+      // honeycomb plating on the wall itself, so the open window stands out as the one clear spot
+      hexRectZ(-W, 0, x0, H, z, ORANGE, 0.5f); hexRectZ(x1, 0, W, H, z, ORANGE, 0.5f);
+      hexRectZ(x0, 0, x1, y0, z, ORANGE, 0.5f); hexRectZ(x0, y1, x1, H, z, ORANGE, 0.5f);
       rectZ(-W, 0, W, H, z, ORANGE, 0.9f);
-      rectZ(x0, y0, x1, y1, z, ORANGE, pulse, true); rectZ(x0, y0, x1, y1, z + 3, ORANGE, 0.6f);
-      line3({x0, y0, z}, {x0, y0, z + 3}, ORANGE, 0.6f); line3({x1, y0, z}, {x1, y0, z + 3}, ORANGE, 0.6f);
-      line3({x0, y1, z}, {x0, y1, z + 3}, ORANGE, 0.6f); line3({x1, y1, z}, {x1, y1, z + 3}, ORANGE, 0.6f);
+      // the window is outlined in white
+      rectZ(x0, y0, x1, y1, z, WHITE, pulse, true); rectZ(x0, y0, x1, y1, z + 3, WHITE, 0.6f);
+      line3({x0, y0, z}, {x0, y0, z + 3}, WHITE, 0.6f); line3({x1, y0, z}, {x1, y0, z + 3}, WHITE, 0.6f);
+      line3({x0, y1, z}, {x0, y1, z + 3}, WHITE, 0.6f); line3({x1, y1, z}, {x1, y1, z + 3}, WHITE, 0.6f);
       line3({-W, 0, z}, {x0, y0, z}, ORANGE, 0.6f); line3({W, 0, z}, {x1, y0, z}, ORANGE, 0.6f);
       line3({-W, H, z}, {x0, y1, z}, ORANGE, 0.6f); line3({W, H, z}, {x1, y1, z}, ORANGE, 0.6f);
       break;
@@ -1003,7 +1100,7 @@ static void drawObstacle(const Obst &o) {
     default: {
       const float x0 = o.a < 0 ? -W : -1, x1 = o.a < 0 ? 1 : W;
       const uint8_t vis = solidBox(x0, 0, z, x1, H, z + 3, RED, pulse, true);
-      if (vis & (1 << 4)) { line3({x0, 0, z}, {x1, H, z}, RED, 0.7f); line3({x0, H, z}, {x1, 0, z}, RED, 0.7f); }
+      if (vis & (1 << 4)) hexRectZ(x0, 0, x1, H, z, ORANGE, 0.5f);   // honeycomb plating on its front
     }
   }
 }
@@ -1102,12 +1199,23 @@ static void renderBoom() {
       prev = w;
     }
   }
-  vtextC(CX0, 14, "CITADEL DESTROYED", 2, YELLOW, 1.2f, true);
-  if (stateT > 90) {
-    char buf[28]; snprintf(buf, sizeof buf, "BONUS %d", bonus);
-    vtextC(CX0, 80, buf, 2, CYAN, 1.2f, true);
+  drawFireworks();
+  char buf[28];
+  snprintf(buf, sizeof buf, "LEVEL %d COMPLETE", wave);
+  vtextC(CX0, 14, buf, 2, YELLOW, 1.2f, true);
+  if (stateT < BOOM_NEXT) {
+    if (stateT > 90) {   // the bonus counts up
+      const int shown = (int)(bonus * fminf(1.0f, (stateT - 90) / 100.0f));
+      snprintf(buf, sizeof buf, "BONUS %d", shown);
+      vtextC(CX0, 80, buf, 2, CYAN, 1.2f, true);
+    }
+    if (stateT > 200 && shieldGained) vtextC(CX0, 96, "SHIELD RESTORED", 1, GREEN, 1.2f);
+  } else {
+    const float a = fminf(1.0f, (stateT - BOOM_NEXT) / 30.0f), pulse = 1.0f + 0.3f * sinf(stateT * 0.12f);
+    vtextC(CX0, 66, "GET READY", 1, WHITE, 1.2f * a);
+    snprintf(buf, sizeof buf, "LEVEL %d", wave + 1);
+    vtextC(CX0, 80, buf, 2, CYAN, 1.2f * a * pulse, true);
   }
-  if (stateT > 200) vtextC(CX0, 96, "SHIELD RESTORED", 1, GREEN, 1.2f);
 }
 static void renderTitle() {
   drawStars3D();
@@ -1206,7 +1314,7 @@ static void drawHud() {
   }
   // right panel: score + wave
   snprintf(buf, sizeof buf, "%06d", score % 1000000); vtext(SW - 44, 117, buf, 1, GREEN, 1.2f);
-  snprintf(buf, sizeof buf, "WAVE %d", wave); vtext(SW - 44, 126, buf, 1, FRAME, 1.3f);
+  snprintf(buf, sizeof buf, "LVL %d", wave); vtext(SW - 44, 126, buf, 1, FRAME, 1.3f);
   // phase readout at the top
   if (scene == S_SPACE) { snprintf(buf, sizeof buf, "TARGETS %d", max(0, need - kills)); vtextC(CX0, 3, buf, 1, CYAN, 1.0f); }
   else if (scene == S_SURFACE) vtextC(CX0, 3, "SURFACE", 1, CYAN, 1.0f);

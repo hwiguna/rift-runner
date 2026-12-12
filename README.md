@@ -46,8 +46,11 @@ walls and floor box you in, and some stretches are roofed over.
 - The **RANGE** readout counts down to the reactor vent in the channel floor. Shoot it as it comes
   up (follow the chevrons). If you miss, you come around for another run.
 
-Destroying the vent gives a bonus and one shield back, then the next wave is a longer, faster
-run with more obstacles. The first run is deliberately slow so you can learn the controls. You start with 6 shields, and any hit costs one.
+Destroying the vent completes the level: fireworks, a bonus and one shield back, then the next
+level is a longer, faster run with more obstacles. Level 1 is deliberately slow, has no gates or
+rim turrets and only one Hornet at a time, so you can learn the controls. Gates appear from level 2,
+turrets and more Hornets join as you go, and the speed tops out at level 11. You start with
+6 shields, and any hit costs one.
 
 Serial (115200): `p` print tilt, `z` re-centre, `x` / `y` invert roll / pitch (saved), `a` autopilot,
 `b` FIRE, `n` skip phase, `S` screenshot.
